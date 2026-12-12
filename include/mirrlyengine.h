@@ -250,12 +250,29 @@ int StopEngineBenchmark(void);
 /* Smart Auto-Pilot Calibration Engine (Free status string via FreeString)    */
 /* -------------------------------------------------------------------------- */
 
+/** Auto-Pilot modes for SetAutoPilotMode / GetAutoPilotMode. */
+enum {
+    MIRRLY_AUTOPILOT_OFF = 0,
+    MIRRLY_AUTOPILOT_FULL_AUTO = 1,
+    MIRRLY_AUTOPILOT_EMERGENCY_RESCUE = 2
+};
+
 void SetAutoPilotEnabled(int enabled);
 int IsAutoPilotEnabled(void);
+void SetAutoPilotMode(int mode);
+int GetAutoPilotMode(void);
 int StartAutoCalibration(const char* network_key, const char* local_mode, int force_recalibrate, int timeout_ms);
 void CancelAutoCalibration(void);
 char* GetAutoCalibrationStatusJson(void);
 void ResetAutoCalibrationCache(void);
+
+/* Unified Engine Settings Inspection & Apply Contract (Free Get* strings via FreeString) */
+/** Caller must free returned string via FreeString(). */
+char* GetEngineSettingsSchemaJson(void);
+/** Caller must free returned string via FreeString(). */
+char* GetEngineSettingsJson(void);
+/** Applies partial or full settings JSON object; returns applied key count (>= 0) or -1 on error. */
+int ApplyEngineSettingsJson(const char* json);
 
 /* Extended DPI / MSS / DoH / Zombie Pool C-ABI Knobs */
 void SetTlsSplitOptions(const char* mode, int delay_ms, int record_fragment);

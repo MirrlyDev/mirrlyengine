@@ -1311,6 +1311,7 @@ pub async fn bridge_ws_isolated(
                         is_media,
                         &base_domain,
                     );
+                    crate::autopilot::record_plane_outcome(dc, is_media, true, n as u64);
                 }
             }
 
@@ -1350,6 +1351,8 @@ pub async fn bridge_ws_isolated(
                     is_media,
                     &base_domain,
                 );
+                crate::autopilot::record_plane_outcome(dc, is_media, false, 0);
+                crate::autopilot::maybe_detect_native_network_change("mtproto");
                 crate::node_independence::NODE_INDEPENDENCE_TRACKER
                     .write()
                     .record_node_stall(&base_domain, 0);

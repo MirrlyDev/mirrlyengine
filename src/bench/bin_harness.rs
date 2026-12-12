@@ -160,6 +160,9 @@ struct LoadedEngineFfi {
     get_warm_pool_status_json: Option<FnGetStr>,
     get_domain_balancer_status_json: Option<FnGetStr>,
     free_string: Option<FnFreeString>,
+    get_engine_settings_json: Option<FnGetStr>,
+    apply_engine_settings_json: Option<FnSetStrInt>,
+    get_auto_calibration_status_json: Option<FnGetStr>,
     start_benchmark: Option<FnStartBench>,
     get_benchmark_status_json: Option<FnGetStr>,
     stop_benchmark: Option<FnStopBench>,
@@ -210,7 +213,12 @@ impl LoadedEngineFfi {
         let _ = resolve_sym!(lib, "GetUsefulRxSliJson", FnGetStr, count);
         let _ = resolve_sym!(lib, "SetAutoPilotEnabled", FnSetInt, count);
         let _ = resolve_sym!(lib, "StartAutoCalibration", FnSetStrVoid, count);
-        let _ = resolve_sym!(lib, "GetAutoCalibrationStatusJson", FnGetStr, count);
+        let get_auto_calibration_status_json =
+            resolve_sym!(lib, "GetAutoCalibrationStatusJson", FnGetStr, count);
+        let get_engine_settings_json =
+            resolve_sym!(lib, "GetEngineSettingsJson", FnGetStr, count);
+        let apply_engine_settings_json =
+            resolve_sym!(lib, "ApplyEngineSettingsJson", FnSetStrInt, count);
         let free_string = resolve_sym!(lib, "FreeString", FnFreeString, count);
         let start_benchmark = resolve_sym!(lib, "StartEngineBenchmark", FnStartBench, count);
         let get_benchmark_status_json =
@@ -243,6 +251,9 @@ impl LoadedEngineFfi {
             get_warm_pool_status_json,
             get_domain_balancer_status_json,
             free_string,
+            get_engine_settings_json,
+            apply_engine_settings_json,
+            get_auto_calibration_status_json,
             start_benchmark,
             get_benchmark_status_json,
             stop_benchmark,
@@ -1123,6 +1134,8 @@ fn run_blackbox_ffi_proxy_thermal(
         }),
         energy_survival: Some(es),
         device_hardware,
+        effective_settings: parse_json_str(ffi, ffi.get_engine_settings_json),
+        autopilot_snapshot: parse_json_str(ffi, ffi.get_auto_calibration_status_json),
     })
 }
 
@@ -1160,6 +1173,15 @@ pub fn run_external_binary_worker(
 
     // Run real C-FFI audit against the loaded library first
     ffi.run_cffi_lifecycle_audit()?;
+    if let Some(ref cfg_json) = cfg.engine_config_json {
+        if !cfg_json.trim().is_empty() {
+            if let Some(apply_fn) = ffi.apply_engine_settings_json {
+                if let Ok(cs) = CString::new(cfg_json.as_str()) {
+                    let _ = unsafe { apply_fn(cs.as_ptr()) };
+                }
+            }
+        }
+    }
 
     let mode_norm = cfg.mode.trim().to_ascii_lowercase();
     let has_bench_syms =
@@ -1307,4 +1329,38 @@ pub fn run_external_binary_worker(
     crate::bench::sanitize_report_for_output(&mut report);
 
     Ok(report)
+}
+
+pub fn inspect_mirrly_so_settings(so_path: &Path) -> Result<String, String> {
+    if !so_path.is_file() {
+        return Err(format!("library not found: {}", so_path.display()));
+    }
+    let lib = DynamicLibrary::open(so_path)?;
+    unsafe {
+        let free_fn: Option<FnFreeString> =
+            lib.get_raw_sym("FreeString").map(|p| std::mem::transmute(p));
+        let take_json = |sym: &str| -> Option<serde_json::Value> {
+            let get_fn: FnGetStr = lib.get_raw_sym(sym).map(|p| std::mem::transmute(p))?;
+            let ptr = get_fn();
+            if ptr.is_null() {
+                return None;
+            }
+            let text = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+            if let Some(f) = free_fn {
+                f(ptr);
+            }
+            serde_json::from_str(&text).ok()
+        };
+        let has_apply = lib.get_raw_sym("ApplyEngineSettingsJson").is_some();
+        let schema = take_json("GetEngineSettingsSchemaJson");
+        let current = take_json("GetEngineSettingsJson");
+        let supports_settings_json = schema.is_some() && current.is_some() && has_apply;
+        Ok(serde_json::json!({
+            "ok": true,
+            "supports_settings_json": supports_settings_json,
+            "schema": schema,
+            "current": current,
+        })
+        .to_string())
+    }
 }

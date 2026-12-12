@@ -14,7 +14,9 @@ use mirrlyengine::{
     SetZombiePoolMaxAgeSecs, StartProxy, StartSocks5Proxy, StopMtprotoProxy, StopProxy,
     StopSocks5Proxy, SetAutoPilotEnabled, IsAutoPilotEnabled, StartAutoCalibration,
     CancelAutoCalibration, GetAutoCalibrationStatusJson, ResetAutoCalibrationCache, GetTcpMss,
-    GetDohMode, SetBatteryQoSLevel, GetBatteryQoSLevel, SetDevicePowerTelemetry,
+    GetDohMode, SetBatteryQoSLevel, GetBatteryQoSLevel, SetDevicePowerTelemetry, SetAutoPilotMode,
+    GetAutoPilotMode, GetEngineSettingsSchemaJson, GetEngineSettingsJson,
+    ApplyEngineSettingsJson,
 };
 use parking_lot::Mutex;
 use std::ffi::{CStr, CString};
@@ -825,4 +827,77 @@ fn autopilot_ffi_toggle_status_and_reset_roundtrip() {
     assert_eq!(mirrlyengine::config::adaptive_parallel_socket_limit(), 1);
     mirrlyengine::config::reset_runtime_thermal_state();
     SetBatteryQoSLevel(prev_qos);
+}
+
+#[test]
+fn autopilot_three_modes_and_unified_settings_json_contract() {
+    let _lock = FFI_TEST_LOCK.lock();
+    struct RestoreAll {
+        ap_mode: c_int,
+        settings_json: String,
+    }
+    impl Drop for RestoreAll {
+        fn drop(&mut self) {
+            if let Ok(cs) = CString::new(self.settings_json.as_str()) {
+                unsafe { ApplyEngineSettingsJson(cs.as_ptr()) };
+            }
+            SetAutoPilotMode(self.ap_mode);
+        }
+    }
+
+    let orig_ptr = GetEngineSettingsJson();
+    assert!(!orig_ptr.is_null());
+    let orig_json = unsafe { CStr::from_ptr(orig_ptr) }.to_string_lossy().into_owned();
+    unsafe { FreeString(orig_ptr) };
+    let _restore = RestoreAll {
+        ap_mode: GetAutoPilotMode(),
+        settings_json: orig_json,
+    };
+
+    // 1. 3-mode AutoPilot parity + SetAutoPilotEnabled(2) compatibility
+    SetAutoPilotMode(2);
+    assert_eq!(GetAutoPilotMode(), 2);
+    assert_eq!(IsAutoPilotEnabled(), 0);
+    SetAutoPilotMode(0);
+    assert_eq!(GetAutoPilotMode(), 0);
+    assert_eq!(IsAutoPilotEnabled(), 0);
+    SetAutoPilotEnabled(2);
+    assert_eq!(GetAutoPilotMode(), 2);
+    SetAutoPilotMode(1);
+    assert_eq!(GetAutoPilotMode(), 1);
+    assert_eq!(IsAutoPilotEnabled(), 1);
+
+    // 2. Schema JSON check
+    let schema_ptr = GetEngineSettingsSchemaJson();
+    assert!(!schema_ptr.is_null());
+    let schema_str = unsafe { CStr::from_ptr(schema_ptr) }.to_string_lossy().into_owned();
+    unsafe { FreeString(schema_ptr) };
+    let schema: serde_json::Value = serde_json::from_str(&schema_str).expect("valid schema JSON");
+    assert_eq!(schema["schema_version"], 1);
+    assert!(schema["knobs"].as_array().is_some_and(|a| a.len() >= 20));
+
+    // 3. ApplyEngineSettingsJson roundtrip & invalid input handling
+    let patch = CString::new(
+        r#"{"autopilot_mode":0,"tls_fingerprint":"firefox","doh_mode":"adguard","tcp_mss":1360,"socks5_optimistic":false}"#,
+    )
+    .unwrap();
+    let count = unsafe { ApplyEngineSettingsJson(patch.as_ptr()) };
+    assert!(count >= 5, "expected >= 5 keys applied, got {count}");
+    assert_eq!(GetAutoPilotMode(), 0);
+    assert_eq!(GetTcpMss(), 1360);
+    assert_eq!(IsSocks5Optimistic(), 0);
+
+    let got_ptr = GetEngineSettingsJson();
+    let got_str = unsafe { CStr::from_ptr(got_ptr) }.to_string_lossy().into_owned();
+    unsafe { FreeString(got_ptr) };
+    let got: serde_json::Value = serde_json::from_str(&got_str).expect("valid settings JSON");
+    assert_eq!(got["autopilot_mode"], 0);
+    assert_eq!(got["tls_fingerprint"], "firefox");
+    assert_eq!(got["doh_mode"], "adguard");
+    assert_eq!(got["tcp_mss"], 1360);
+    assert_eq!(got["socks5_optimistic"], false);
+
+    let bad = CString::new("not valid json").unwrap();
+    assert_eq!(unsafe { ApplyEngineSettingsJson(bad.as_ptr()) }, -1);
+    assert_eq!(unsafe { ApplyEngineSettingsJson(std::ptr::null()) }, -1);
 }

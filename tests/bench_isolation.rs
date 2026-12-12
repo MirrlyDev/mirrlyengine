@@ -24,6 +24,7 @@ fn isolated_benchmark_never_mutates_global_stats() {
         live_probe_domain: None,
         device_label: Some("isolation-test".to_string()),
         device_offline_confirmed: false,
+        engine_config_json: None,
     };
 
     let report = run_blocking(cfg, CancellationToken::new(), None).expect("isolated bench");
@@ -73,6 +74,7 @@ fn isolated_benchmark_never_mutates_global_stats() {
         live_probe_domain: None,
         device_label: Some("isolation-energy-test".to_string()),
         device_offline_confirmed: false,
+        engine_config_json: None,
     };
     let es_report = run_blocking(es_cfg, CancellationToken::new(), None).expect("isolated energy_survival");
     assert!(es_report.energy_survival.is_some());

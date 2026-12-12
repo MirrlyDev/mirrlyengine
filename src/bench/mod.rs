@@ -42,6 +42,8 @@ pub struct BenchConfig {
     pub device_label: Option<String>,
     #[serde(default)]
     pub device_offline_confirmed: bool,
+    #[serde(default)]
+    pub engine_config_json: Option<String>,
 }
 
 impl Default for BenchConfig {
@@ -57,6 +59,7 @@ impl Default for BenchConfig {
             live_probe_domain: None,
             device_label: None,
             device_offline_confirmed: false,
+            engine_config_json: None,
         }
     }
 }
@@ -343,6 +346,10 @@ pub struct BenchReport {
     pub energy_survival: Option<EnergySurvivalReport>,
     #[serde(default)]
     pub device_hardware: Option<DeviceHardwareMetrics>,
+    #[serde(default)]
+    pub effective_settings: Option<serde_json::Value>,
+    #[serde(default)]
+    pub autopilot_snapshot: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1165,6 +1172,11 @@ pub fn run_blocking(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
+    if let Some(ref cfg_json) = cfg.engine_config_json {
+        if !cfg_json.trim().is_empty() {
+            let _ = crate::apply_engine_settings_json(cfg_json);
+        }
+    }
     let proc_start = capture_process_resources();
     let hw_start = metrics::capture_device_hardware_snapshot();
     let t_start = Instant::now();
@@ -1709,6 +1721,8 @@ pub fn run_blocking(
         process_metrics,
         energy_survival,
         device_hardware,
+        effective_settings: serde_json::from_str(&crate::build_engine_settings_json()).ok(),
+        autopilot_snapshot: serde_json::from_str(&crate::autopilot::get_auto_calibration_status_json()).ok(),
     })
 }
 
@@ -1729,6 +1743,7 @@ mod tests {
             live_probe_domain: None,
             device_label: Some("unit-test-pc".to_string()),
             device_offline_confirmed: false,
+            engine_config_json: None,
         };
 
         let report = run_blocking(cfg, CancellationToken::new(), None).expect("bench succeeds");
@@ -1753,6 +1768,7 @@ mod tests {
             live_probe_domain: None,
             device_label: Some("unit-test-gauntlet".to_string()),
             device_offline_confirmed: false,
+            engine_config_json: None,
         };
         let g_report = run_blocking(g_cfg, CancellationToken::new(), None).expect("gauntlet succeeds");
         assert_eq!(g_report.schema_version, 3);
@@ -1778,6 +1794,7 @@ mod tests {
             live_probe_domain: None,
             device_label: Some("unit-test-offline".to_string()),
             device_offline_confirmed: true,
+            engine_config_json: None,
         };
         let o_report = run_blocking(o_cfg, CancellationToken::new(), None).expect("offline succeeds");
         assert!(o_report.hardware_offline_verified);
@@ -1800,6 +1817,7 @@ mod tests {
             live_probe_domain: None,
             device_label: Some("unit-test-energy".to_string()),
             device_offline_confirmed: false,
+            engine_config_json: None,
         };
 
         let report = run_blocking(cfg, CancellationToken::new(), None).expect("energy_survival succeeds");
@@ -1914,6 +1932,7 @@ mod tests {
             live_probe_domain: None,
             device_label: Some("Antigravity Neural Claude Gemini Host".to_string()),
             device_offline_confirmed: false,
+            engine_config_json: None,
         };
         let mut rep = run_blocking(cfg, CancellationToken::new(), None).expect("bench succeeds");
         rep.binary_meta = Some(BinaryArtifactMeta {

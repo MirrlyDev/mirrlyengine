@@ -44,6 +44,8 @@ fn print_help() {
            --listen-port <port>                        Local port for live-socks5 / live-mtproto tap\n\
            --secret <hex>                              MTProto dd/ee secret hex for --engine\n\
            --socks-auth <user:pass>                    Optional SOCKS5 credentials for --engine\n\
+           --engine-config-json <json|@path>           Engine settings JSON or @file overrides\n\
+           --inspect-settings <so_path>                Print GetEngineSettingsSchemaJson + current JSON\n\
            --label-a <name>                            Override label for binary/engine A\n\
            --label-b <name>                            Override label for binary/engine B\n\
            --compare <a.json> <b.json>                 Compare two saved JSON reports visually & in CLI\n\
@@ -209,6 +211,11 @@ fn spawn_isolated_binary_worker(
     }
     if let Some(ref domain) = cfg.live_probe_domain {
         cmd.arg("--domain").arg(domain);
+    }
+    if let Some(ref cfg_json) = cfg.engine_config_json {
+        if !cfg_json.trim().is_empty() {
+            cmd.arg("--engine-config-json").arg(cfg_json);
+        }
     }
     if let Some(lbl) = label_override.or(cfg.device_label.as_deref()) {
         cmd.arg("--label").arg(lbl);
@@ -793,6 +800,8 @@ fn main() {
     let mut serve_mirrly_so: Option<PathBuf> = None;
     let mut serve_port_bind: u16 = 0;
     let mut serve_dc_ips: Option<String> = None;
+    let mut inspect_settings_so: Option<PathBuf> = None;
+    let mut engine_config_json: Option<String> = None;
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -953,6 +962,27 @@ fn main() {
                     serve_dc_ips = Some(v.clone());
                 }
             }
+            "--engine-config-json" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    let resolved = if let Some(path) = v.strip_prefix('@') {
+                        std::fs::read_to_string(path).unwrap_or_else(|e| {
+                            eprintln!("Failed to read --engine-config-json file '{path}': {e}");
+                            std::process::exit(2);
+                        })
+                    } else {
+                        v.clone()
+                    };
+                    engine_config_json = Some(resolved.clone());
+                    cfg.engine_config_json = Some(resolved);
+                }
+            }
+            "--inspect-settings" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    inspect_settings_so = Some(PathBuf::from(v));
+                }
+            }
             "--compare" => {
                 let Some(a) = args.get(i + 1) else {
                     eprintln!("--compare requires two JSON file paths: --compare <a.json> <b.json>");
@@ -1019,6 +1049,22 @@ fn main() {
         std::process::exit(2);
     }
 
+    if let Some(ref so_path) = inspect_settings_so {
+        match mirrlyengine::bench::bin_harness::inspect_mirrly_so_settings(so_path) {
+            Ok(json) => {
+                println!("{json}");
+                return;
+            }
+            Err(e) => {
+                println!(
+                    "{}",
+                    serde_json::json!({"ok": false, "error": e})
+                );
+                std::process::exit(1);
+            }
+        }
+    }
+
     // Internal helper server mode (--serve-mirrly-so <path>) for isolated PID comparison
     if let Some(ref so_path) = serve_mirrly_so {
         if let Err(e) = run_mirrly_so_server(
@@ -1027,6 +1073,7 @@ fn main() {
             serve_port_bind,
             secret.as_deref(),
             serve_dc_ips.as_deref(),
+            engine_config_json.as_deref(),
         ) {
             eprintln!("mirrly-so server error: {e}");
             std::process::exit(1);
@@ -1068,6 +1115,7 @@ fn main() {
             socks_auth: socks_auth.clone(),
             label: label_a.clone().or_else(|| cfg.device_label.clone()),
             listen_port,
+            engine_config_json: engine_config_json.clone(),
         };
         println!(
             "[1/2] Benchmarking Engine A: {}",
@@ -1092,6 +1140,7 @@ fn main() {
             socks_auth: socks_auth.clone(),
             label: label_b.clone().or_else(|| cfg.device_label.clone()),
             listen_port,
+            engine_config_json: engine_config_json.clone(),
         };
         println!(
             "[2/2] Benchmarking Engine B: {}",
@@ -1154,6 +1203,7 @@ fn main() {
             socks_auth: socks_auth.clone(),
             label: cfg.device_label.clone(),
             listen_port,
+            engine_config_json: engine_config_json.clone(),
         };
         let mut report = match run_external_engine_benchmark(&tgt, &cfg, &opts) {
             Ok(r) => r,

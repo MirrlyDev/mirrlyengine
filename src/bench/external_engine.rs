@@ -115,6 +115,7 @@ pub struct ExternalEngineOptions {
     pub socks_auth: Option<(String, String)>,
     pub label: Option<String>,
     pub listen_port: Option<u16>,
+    pub engine_config_json: Option<String>,
 }
 
 impl Default for ExternalEngineOptions {
@@ -125,6 +126,7 @@ impl Default for ExternalEngineOptions {
             socks_auth: None,
             label: None,
             listen_port: None,
+            engine_config_json: None,
         }
     }
 }
@@ -288,6 +290,107 @@ pub fn split_command_line(input: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+unsafe fn apply_json_overrides_to_loaded_so(lib: &DynamicLibrary, raw_json: &str) {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_json) else {
+        return;
+    };
+    if let Some(p) = lib.get_raw_sym("ApplyEngineSettingsJson") {
+        let f: unsafe extern "C" fn(*const c_char) -> c_int = std::mem::transmute(p);
+        if let Ok(cs) = CString::new(raw_json) {
+            let _ = f(cs.as_ptr());
+        }
+        return;
+    }
+    let Some(obj) = val.as_object() else {
+        return;
+    };
+    type FnSetInt = unsafe extern "C" fn(c_int);
+    let as_bool_int = |key: &str| -> Option<c_int> {
+        let v = obj.get(key)?;
+        if let Some(b) = v.as_bool() {
+            Some(i32::from(b))
+        } else if let Some(n) = v.as_i64() {
+            Some(i32::from(n != 0))
+        } else if let Some(s) = v.as_str() {
+            match s.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "on" => Some(1),
+                "0" | "false" | "off" => Some(0),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    };
+    let as_int = |key: &str| -> Option<c_int> {
+        let v = obj.get(key)?;
+        v.as_i64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+            .map(|n| n as c_int)
+    };
+    if let Some(m) = as_int("autopilot_mode") {
+        if let Some(p) = lib.get_raw_sym("SetAutoPilotEnabled") {
+            let f: FnSetInt = std::mem::transmute(p);
+            f(m);
+        }
+    }
+    for (key, sym) in [
+        ("tls_enabled", "SetTlsEnabled"),
+        ("flowseal_per_dc_enabled", "SetFlowsealPerDcEnabled"),
+        ("tls_split_all_domains", "SetTlsSplitAllDomainsEnabled"),
+        ("ws_http_fallback", "SetWsHttpFallbackEnabled"),
+        ("tls_record_padding", "SetTlsRecordPaddingEnabled"),
+        ("tls_client_hello_split", "SetTlsClientHelloSplitEnabled"),
+        ("socks5_optimistic", "SetSocks5Optimistic"),
+        ("tcp_nodelay", "SetTcpNoDelay"),
+        ("dial_throttling", "SetDialThrottlingEnabled"),
+        ("media_cdn_stripe", "SetMediaCdnStripeEnabled"),
+        ("socks5_safe_media_handshake", "SetSocks5SafeMediaHandshakeEnabled"),
+        ("cf_h2_media", "SetCfH2Media"),
+        ("cellular_network", "SetCellularNetwork"),
+    ] {
+        if let Some(v) = as_bool_int(key) {
+            if let Some(p) = lib.get_raw_sym(sym) {
+                let f: FnSetInt = std::mem::transmute(p);
+                f(v);
+            }
+        }
+    }
+    for (key, sym) in [
+        ("socks5_uplink_mode", "SetSocks5UplinkMode"),
+        ("media_gateway_mode", "SetMediaGatewayMode"),
+        ("battery_qos_level", "SetBatteryQoSLevel"),
+        ("mtproto_pool_size", "SetPoolSize"),
+        ("pool_size", "SetPoolSize"),
+        ("proxy_protocol", "SetProxyProtocol"),
+    ] {
+        if let Some(v) = as_int(key) {
+            if let Some(p) = lib.get_raw_sym(sym) {
+                let f: FnSetInt = std::mem::transmute(p);
+                f(v);
+            }
+        }
+    }
+}
+
+unsafe fn query_loaded_so_json_sym(lib: &DynamicLibrary, sym: &str) -> serde_json::Value {
+    type FnGetStr = unsafe extern "C" fn() -> *mut c_char;
+    type FnFreeStr = unsafe extern "C" fn(*mut c_char);
+    let Some(p) = lib.get_raw_sym(sym) else {
+        return serde_json::Value::Null;
+    };
+    let get_fn: FnGetStr = std::mem::transmute(p);
+    let ptr = get_fn();
+    if ptr.is_null() {
+        return serde_json::Value::Null;
+    }
+    let text = std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned();
+    if let Some(fp) = lib.get_raw_sym("FreeString").or_else(|| lib.get_raw_sym("FreeEngineString")) {
+        let free_fn: FnFreeStr = std::mem::transmute(fp);
+        free_fn(ptr);
+    }
+    serde_json::from_str(&text).unwrap_or(serde_json::Value::Null)
+}
+
 /// Runs a compiled `mirrlyengine` shared library in an isolated helper server process,
 /// printing `MIRRLY_SERVE_READY <port>` once bound so the parent benchmark measures solely
 /// this child OS PID.
@@ -297,6 +400,7 @@ pub fn run_mirrly_so_server(
     port: u16,
     secret: Option<&str>,
     dc_ips: Option<&str>,
+    engine_config_json: Option<&str>,
 ) -> Result<(), String> {
     if !so_path.is_file() {
         return Err(format!("library not found: {}", so_path.display()));
@@ -313,6 +417,19 @@ pub fn run_mirrly_so_server(
     type FnSetTelemetry = unsafe extern "C" fn(c_int, c_int, c_int, c_int, c_int);
 
     unsafe {
+        if let Some(raw_cfg) = engine_config_json {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_cfg) {
+                if let Some(wt) = val
+                    .get("worker_threads")
+                    .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                {
+                    if let Some(p) = lib.get_raw_sym("SetRuntimeWorkerThreads") {
+                        let f: unsafe extern "C" fn(c_int) -> c_int = std::mem::transmute(p);
+                        let _ = f(wt as c_int);
+                    }
+                }
+            }
+        }
         if let Some(p) = lib.get_raw_sym("SetScreenState") {
             let f: FnSetTwoInts = std::mem::transmute(p);
             f(1, 0);
@@ -353,6 +470,11 @@ pub fn run_mirrly_so_server(
                         f(1);
                     }
                 }
+                if let Some(raw_cfg) = engine_config_json {
+                    if !raw_cfg.trim().is_empty() {
+                        apply_json_overrides_to_loaded_so(&lib, raw_cfg);
+                    }
+                }
                 let raw_start = lib
                     .get_raw_sym("StartSocks5Proxy")
                     .ok_or_else(|| "missing StartSocks5Proxy".to_string())?;
@@ -386,6 +508,11 @@ pub fn run_mirrly_so_server(
                         let f: FnSetInt = std::mem::transmute(p);
                         f(1);
                     }
+                    if let Some(raw_cfg) = engine_config_json {
+                        if !raw_cfg.trim().is_empty() {
+                            apply_json_overrides_to_loaded_so(&lib, raw_cfg);
+                        }
+                    }
                     let c_sec = CString::new(sec_str).map_err(|_| "invalid secret string")?;
                     let c_dc = CString::new(dc_ips.unwrap_or("")).map_err(|_| "invalid dc_ips")?;
                     let raw_start = lib
@@ -418,6 +545,11 @@ pub fn run_mirrly_so_server(
                         f(c_dom.as_ptr());
                     } else if domain_opt.is_some() {
                         return Err("external C-FFI engine does not support ee FakeTLS secrets (missing SetFakeTlsDomain); use a dd secret".to_string());
+                    }
+                    if let Some(raw_cfg) = engine_config_json {
+                        if !raw_cfg.trim().is_empty() {
+                            apply_json_overrides_to_loaded_so(&lib, raw_cfg);
+                        }
                     }
                     let eff_dc_ips = dc_ips
                         .map(str::trim)
@@ -473,12 +605,31 @@ pub fn run_mirrly_so_server(
         let _ = std::io::stdout().flush();
     }
 
-    // Stay parked until parent terminates us or stdin closes.
-    let mut stdin_buf = [0u8; 16];
-    while let Ok(n) = std::io::stdin().read(&mut stdin_buf) {
+    // Stay parked until parent requests a snapshot, sends quit, or closes stdin.
+    let mut stdin_reader = BufReader::new(std::io::stdin());
+    let mut line = String::new();
+    while let Ok(n) = stdin_reader.read_line(&mut line) {
         if n == 0 {
             break;
         }
+        let cmd = line.trim();
+        if cmd.eq_ignore_ascii_case("snapshot") {
+            unsafe {
+                let settings = query_loaded_so_json_sym(&lib, "GetEngineSettingsJson");
+                let autopilot = query_loaded_so_json_sym(&lib, "GetAutoCalibrationStatusJson");
+                let stats = query_loaded_so_json_sym(&lib, "GetStatsJson");
+                let snap = serde_json::json!({
+                    "settings": settings,
+                    "autopilot": autopilot,
+                    "stats": stats,
+                });
+                println!("MIRRLY_SERVE_SNAPSHOT {}", snap);
+                let _ = std::io::stdout().flush();
+            }
+        } else if cmd.eq_ignore_ascii_case("quit") {
+            break;
+        }
+        line.clear();
     }
     unsafe {
         if let Some(p) = lib.get_raw_sym("StopProxy") {
@@ -518,7 +669,48 @@ struct RunningTarget {
     pid: Option<u32>,
     artifact_path: String,
     sha256: String,
+    stdout_reader: Option<BufReader<std::process::ChildStdout>>,
     _guard: Option<ChildGuard>,
+}
+
+fn capture_running_target_snapshot(
+    running: &mut RunningTarget,
+) -> (Option<serde_json::Value>, Option<serde_json::Value>) {
+    let Some(mut reader) = running.stdout_reader.take() else {
+        return (None, None);
+    };
+    let Some(ref mut guard) = running._guard else {
+        return (None, None);
+    };
+    let Some(ref mut stdin) = guard.child.stdin else {
+        return (None, None);
+    };
+    if stdin.write_all(b"snapshot\n").is_err() || stdin.flush().is_err() {
+        return (None, None);
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel::<String>(1);
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        while let Ok(n) = reader.read_line(&mut line) {
+            if n == 0 {
+                break;
+            }
+            if let Some(rest) = line.trim().strip_prefix("MIRRLY_SERVE_SNAPSHOT ") {
+                let _ = tx.try_send(rest.to_string());
+                break;
+            }
+            line.clear();
+        }
+    });
+    let Ok(raw) = rx.recv_timeout(Duration::from_millis(500)) else {
+        return (None, None);
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return (None, None);
+    };
+    let settings = val.get("settings").filter(|v| !v.is_null()).cloned();
+    let autopilot = val.get("autopilot").filter(|v| !v.is_null()).cloned();
+    (settings, autopilot)
 }
 
 fn pick_ephemeral_port() -> Result<u16, String> {
@@ -580,6 +772,7 @@ fn start_target(
     raw_secret_hex: &str,
     domain: &str,
     upstream_addr: Option<SocketAddr>,
+    engine_config_json: Option<&str>,
 ) -> Result<RunningTarget, String> {
     match target {
         ExternalEngineTarget::MirrlySo(so_path) => {
@@ -597,8 +790,13 @@ fn start_target(
                 .arg("--serve-port")
                 .arg("0")
                 .arg("--secret")
-                .arg(secret_full)
-                .stdin(Stdio::piped())
+                .arg(secret_full);
+            if let Some(raw_cfg) = engine_config_json {
+                if !raw_cfg.trim().is_empty() {
+                    cmd.arg("--engine-config-json").arg(raw_cfg);
+                }
+            }
+            cmd.stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
             attach_parent_death_signal(&mut cmd);
@@ -662,6 +860,7 @@ fn start_target(
                 pid,
                 artifact_path: so_path.to_string_lossy().into_owned(),
                 sha256,
+                stdout_reader: Some(reader),
                 _guard: Some(ChildGuard { child }),
             })
         }
@@ -721,6 +920,7 @@ fn start_target(
                 pid,
                 artifact_path: path.to_string_lossy().into_owned(),
                 sha256,
+                stdout_reader: None,
                 _guard: Some(ChildGuard { child }),
             })
         }
@@ -764,6 +964,7 @@ fn start_target(
                 pid,
                 artifact_path: tokens[0].clone(),
                 sha256,
+                stdout_reader: None,
                 _guard: Some(ChildGuard { child }),
             })
         }
@@ -791,6 +992,7 @@ fn start_target(
                         .unwrap_or_default()
                 ),
                 sha256: String::new(),
+                stdout_reader: None,
                 _guard: None,
             })
         }
@@ -2071,7 +2273,15 @@ fn run_live_session_monitor(
     raw_secret_hex: &str,
     domain: &str,
 ) -> Result<BenchReport, String> {
-    let running = start_target(target, opts.proto, secret_full, raw_secret_hex, domain, None)?;
+    let mut running = start_target(
+        target,
+        opts.proto,
+        secret_full,
+        raw_secret_hex,
+        domain,
+        None,
+        opts.engine_config_json.as_deref(),
+    )?;
     if opts.proto.is_socks5() {
         if let Err(err) = preflight_socks5_ready(running.addr, opts.socks_auth.as_ref()) {
             drop(running._guard);
@@ -2222,6 +2432,7 @@ fn run_live_session_monitor(
     let hw_end = capture_device_hardware_snapshot();
     let device_hardware = diff_device_hardware(&hw_start, &hw_end);
     let total_duration_ms = t_start.elapsed().as_millis().max(100) as u64;
+    let (effective_settings, autopilot_snapshot) = capture_running_target_snapshot(&mut running);
     drop(running._guard);
 
     let (os_user, os_kern, peak_rss_mb, current_rss_mb, vol_ctx, nonvol_ctx) =
@@ -2571,6 +2782,8 @@ fn run_live_session_monitor(
         }),
         energy_survival: Some(es),
         device_hardware,
+        effective_settings,
+        autopilot_snapshot,
     })
 }
 
@@ -2621,13 +2834,14 @@ pub fn run_external_engine_benchmark(
         | ExternalProto::LiveMtproto => None,
     };
 
-    let running = start_target(
+    let mut running = start_target(
         target,
         opts.proto,
         &secret_full,
         &raw_secret_hex,
         &domain,
         upstream_hint,
+        opts.engine_config_json.as_deref(),
     )?;
 
     if opts.proto.is_socks5() {
@@ -2966,6 +3180,7 @@ pub fn run_external_engine_benchmark(
     let total_duration_ms = t_start.elapsed().as_millis() as u64;
 
     // Tear down mock upstreams and child engine process cleanly.
+    let (effective_settings, autopilot_snapshot) = capture_running_target_snapshot(&mut running);
     drop(running._guard);
     for (addr, stop) in echo_addrs.into_iter().zip(echo_stops) {
         stop.store(true, Ordering::Release);
@@ -3334,6 +3549,8 @@ pub fn run_external_engine_benchmark(
         }),
         energy_survival: Some(es),
         device_hardware,
+        effective_settings,
+        autopilot_snapshot,
     })
 }
 

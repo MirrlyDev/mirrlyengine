@@ -39,11 +39,15 @@ use tokio_util::sync::CancellationToken;
 
 static RUNTIME: OnceCell<Runtime> = OnceCell::new();
 static ENGINE_STARTED_AT: OnceCell<Instant> = OnceCell::new();
-static MTPROTO_RUNNING: AtomicBool = AtomicBool::new(false);
-static SOCKS5_RUNNING: AtomicBool = AtomicBool::new(false);
+pub(crate) static MTPROTO_RUNNING: AtomicBool = AtomicBool::new(false);
+pub(crate) static SOCKS5_RUNNING: AtomicBool = AtomicBool::new(false);
 static MTPROTO_LISTEN_PORT: AtomicU16 = AtomicU16::new(0);
 static SOCKS5_LISTEN_PORT: AtomicU16 = AtomicU16::new(0);
 static REQUESTED_RUNTIME_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+pub fn is_any_proxy_running() -> bool {
+    MTPROTO_RUNNING.load(Ordering::Acquire) || SOCKS5_RUNNING.load(Ordering::Acquire)
+}
 
 fn mark_engine_started() {
     ENGINE_STARTED_AT.get_or_init(Instant::now);
@@ -68,6 +72,7 @@ pub fn build_stats_json() -> String {
         })
         .unwrap_or((0, 0));
 
+    config::maybe_refresh_autonomous_sysfs_telemetry();
     let telemetry = config::get_device_power_telemetry();
     let mut obj = serde_json::json!({
         "connections_total": STATS.connections_total.load(Ordering::Relaxed),
@@ -135,7 +140,10 @@ pub fn build_stats_json() -> String {
         let bal = balancer::BALANCER.read().get_health_summary();
         let tls = tls_observability::TLS_TRACKER.read().get_status();
         let (h2_pooled_lanes, h2_unsupported_domains) = cf_h2::summary_counts();
-        let (ap_enabled, ap_diag, tspu_16kb) = autopilot::get_live_diagnosis_snapshot();
+        let ap_snap = autopilot::get_live_autopilot_telemetry();
+        let ap_enabled = ap_snap.enabled;
+        let ap_diag = ap_snap.diagnosis_code;
+        let tspu_16kb = ap_snap.tspu_16kb_detected;
         map.insert(
             "balancer_active_domain".to_string(),
             serde_json::json!(bal.active_domain),
@@ -181,12 +189,52 @@ pub fn build_stats_json() -> String {
             serde_json::json!(ap_enabled),
         );
         map.insert(
+            "autopilot_mode".to_string(),
+            serde_json::json!(ap_snap.mode),
+        );
+        map.insert(
+            "autopilot_mode_name".to_string(),
+            serde_json::json!(ap_snap.mode_name),
+        );
+        map.insert(
             "autopilot_diagnosis".to_string(),
             serde_json::json!(ap_diag),
         );
         map.insert(
             "tspu_16kb_detected".to_string(),
             serde_json::json!(tspu_16kb),
+        );
+        map.insert(
+            "emergency_rescue_applied".to_string(),
+            serde_json::json!(ap_snap.emergency_rescue_applied),
+        );
+        map.insert(
+            "emergency_rescue_reason".to_string(),
+            serde_json::json!(ap_snap.emergency_rescue_reason),
+        );
+        map.insert(
+            "plane_network_online".to_string(),
+            serde_json::json!(ap_snap.plane_health.network_online),
+        );
+        map.insert(
+            "plane_chats_ok".to_string(),
+            serde_json::json!(ap_snap.plane_health.chats_ok),
+        );
+        map.insert(
+            "plane_media_ok".to_string(),
+            serde_json::json!(ap_snap.plane_health.media_ok),
+        );
+        map.insert(
+            "escalation_round".to_string(),
+            serde_json::json!(ap_snap.plane_health.escalation_round),
+        );
+        map.insert(
+            "route_fingerprint".to_string(),
+            serde_json::json!(ap_snap.plane_health.route_fingerprint),
+        );
+        map.insert(
+            "power_telemetry_source".to_string(),
+            serde_json::json!(config::get_power_telemetry_source()),
         );
         map.insert(
             "socks5_optimistic_enabled".to_string(),
@@ -475,6 +523,7 @@ pub unsafe extern "C" fn StartProxy(
         }
     };
 
+    let rt_handle = rt.handle().clone();
     *guard = Some(MtprotoState {
         pool,
         handle,
@@ -485,6 +534,7 @@ pub unsafe extern "C" fn StartProxy(
     mark_engine_started();
     MTPROTO_LISTEN_PORT.store(bound_port, Ordering::Release);
     MTPROTO_RUNNING.store(true, Ordering::Release);
+    autopilot::maybe_auto_bootstrap_calibration(&rt_handle, "mtproto");
 
     0
 }
@@ -581,6 +631,7 @@ pub unsafe extern "C" fn StartSocks5Proxy(
         }
     };
 
+    let rt_handle = rt.handle().clone();
     *guard = Some(Socks5State {
         handle,
         cancel_tasks,
@@ -590,6 +641,7 @@ pub unsafe extern "C" fn StartSocks5Proxy(
     mark_engine_started();
     SOCKS5_LISTEN_PORT.store(bound_port, Ordering::Release);
     SOCKS5_RUNNING.store(true, Ordering::Release);
+    autopilot::maybe_auto_bootstrap_calibration(&rt_handle, "socks5");
 
     0
 }
@@ -807,9 +859,16 @@ pub extern "C" fn WarmupWsPool() {
 pub extern "C" fn OnScreenWakeup() {
     crate::linfo!("OnScreenWakeup: triggering predictive wake and preserving endpoint rate-limit quarantine");
     network_profile::ensure_screen_on();
+    config::maybe_refresh_autonomous_sysfs_telemetry();
     config::SCREEN_WAKE_NOTIFY.notify_waiters();
     config::POWER_STATE_NOTIFY.notify_waiters();
     if !network_profile::is_network_offline() {
+        let local_mode = if SOCKS5_RUNNING.load(Ordering::Relaxed) {
+            "socks5"
+        } else {
+            "mtproto"
+        };
+        autopilot::maybe_detect_native_network_change(local_mode);
         cfproxy::clear_all_recovery_cooldowns();
         cfproxy::reset_global_uplink_backoff();
         WarmupWsPool();
@@ -824,8 +883,15 @@ pub extern "C" fn SetScreenState(screen_on: c_int, power_save_mode: c_int) {
     let is_saver = power_save_mode != 0;
     let woke_up = network_profile::update_runtime_power(is_on, is_saver);
     if woke_up {
+        config::maybe_refresh_autonomous_sysfs_telemetry();
         config::SCREEN_WAKE_NOTIFY.notify_waiters();
         if !network_profile::is_network_offline() {
+            let local_mode = if SOCKS5_RUNNING.load(Ordering::Relaxed) {
+                "socks5"
+            } else {
+                "mtproto"
+            };
+            autopilot::maybe_detect_native_network_change(local_mode);
             cfproxy::clear_all_recovery_cooldowns();
             cfproxy::reset_global_uplink_backoff();
             WarmupWsPool();
@@ -1742,12 +1808,359 @@ pub unsafe extern "C" fn StopEngineBenchmark() -> c_int {
 
 #[no_mangle]
 pub extern "C" fn SetAutoPilotEnabled(enabled: c_int) {
-    autopilot::set_auto_pilot_enabled(enabled != 0);
+    let mode = match enabled {
+        0 => autopilot::AUTOPILOT_MODE_OFF,
+        2 => autopilot::AUTOPILOT_MODE_EMERGENCY_RESCUE,
+        _ => autopilot::AUTOPILOT_MODE_FULL_AUTO,
+    };
+    autopilot::set_auto_pilot_mode(mode);
 }
 
 #[no_mangle]
 pub extern "C" fn IsAutoPilotEnabled() -> c_int {
     i32::from(autopilot::is_auto_pilot_enabled())
+}
+
+#[no_mangle]
+pub extern "C" fn SetAutoPilotMode(mode: c_int) {
+    autopilot::set_auto_pilot_mode(mode);
+}
+
+#[no_mangle]
+pub extern "C" fn GetAutoPilotMode() -> c_int {
+    autopilot::get_auto_pilot_mode()
+}
+
+pub fn build_engine_settings_schema_json() -> String {
+    let schema = serde_json::json!({
+        "schema_version": 1,
+        "knobs": [
+            {"key":"autopilot_mode","label":"Режим Автопилота","group":"autopilot","kind":"enum","default":1,"options":["0","1","2"],"managed_by_autopilot":false,"requires_restart":false},
+            {"key":"worker_threads","label":"Потоки Tokio","group":"runtime","kind":"int","default":0,"min":0,"max":16,"managed_by_autopilot":false,"requires_restart":true},
+            {"key":"battery_qos_level","label":"Battery QoS","group":"power","kind":"enum","default":0,"options":["0","1","2"],"managed_by_autopilot":false,"requires_restart":false},
+            {"key":"tls_enabled","label":"TLS шифрование","group":"tls","kind":"bool","default":true,"managed_by_autopilot":true,"requires_restart":false},
+            {"key":"tls_fingerprint","label":"TLS Fingerprint","group":"tls","kind":"enum","default":"chrome","options":["chrome","firefox","safari","ios","randomized"],"managed_by_autopilot":true,"requires_restart":false},
+            {"key":"tls_client_hello_split","label":"Split ClientHello SNI","group":"dpi","kind":"bool","default":true,"managed_by_autopilot":true,"requires_restart":false},
+            {"key":"tls_split_all_domains","label":"Split всех доменов","group":"dpi","kind":"bool","default":true,"managed_by_autopilot":true,"requires_restart":false},
+            {"key":"tls_split_mode","label":"Режим Split","group":"dpi","kind":"enum","default":"sni_mid","options":["sni_mid","byte_2","byte_5","multisplit"],"managed_by_autopilot":true,"requires_restart":false},
+            {"key":"tls_split_delay_ms","label":"Задержка Split ms","group":"dpi","kind":"int","default":0,"min":0,"max":100,"managed_by_autopilot":true,"requires_restart":false},
+            {"key":"tls_record_fragment","label":"Фрагментация TLS записей","group":"dpi","kind":"bool","default":false,"managed_by_autopilot":true,"requires_restart":false},
+            {"key":"tls_record_padding","label":"TLS Record Padding","group":"dpi","kind":"bool","default":false,"managed_by_autopilot":true,"requires_restart":false},
+            {"key":"ws_http_fallback","label":"HTTP 80 Fallback","group":"dpi","kind":"bool","default":true,"managed_by_autopilot":true,"requires_restart":false},
+            {"key":"doh_mode","label":"Резолвер DoH","group":"dns","kind":"enum","default":"auto","options":["auto","system_only","yandex","adguard","cloudflare_clean","comss"],"managed_by_autopilot":true,"requires_restart":false},
+            {"key":"flowseal_per_dc_enabled","label":"Flowseal Per-DC изоляция","group":"routing","kind":"bool","default":true,"managed_by_autopilot":true,"requires_restart":false},
+            {"key":"socks5_uplink_mode","label":"SOCKS5 Uplink","group":"routing","kind":"enum","default":0,"options":["0","1"],"managed_by_autopilot":true,"requires_restart":false},
+            {"key":"socks5_optimistic","label":"SOCKS5 Optimistic 0-RTT","group":"routing","kind":"bool","default":true,"managed_by_autopilot":true,"requires_restart":false},
+            {"key":"media_cdn_stripe","label":"Media CDN Stripe","group":"media","kind":"bool","default":true,"managed_by_autopilot":true,"requires_restart":false},
+            {"key":"socks5_safe_media_handshake","label":"Safe Media Handshake","group":"media","kind":"bool","default":true,"managed_by_autopilot":true,"requires_restart":false},
+            {"key":"media_gateway_mode","label":"Media Gateway Mode","group":"media","kind":"enum","default":0,"options":["0","1","2"],"managed_by_autopilot":true,"requires_restart":false},
+            {"key":"tcp_nodelay","label":"TCP_NODELAY","group":"socket","kind":"bool","default":true,"managed_by_autopilot":true,"requires_restart":false},
+            {"key":"tcp_mss","label":"TCP MSS Clamp","group":"socket","kind":"int","default":0,"min":-1,"max":1460,"managed_by_autopilot":true,"requires_restart":false},
+            {"key":"socket_buffer_ceiling","label":"Потолок буфера сокета","group":"socket","kind":"int","default":2097152,"min":32768,"max":8388608,"managed_by_autopilot":true,"requires_restart":false},
+            {"key":"socket_recv_buf","label":"SO_RCVBUF байт","group":"socket","kind":"int","default":0,"min":0,"max":8388608,"managed_by_autopilot":true,"requires_restart":false},
+            {"key":"socket_send_buf","label":"SO_SNDBUF байт","group":"socket","kind":"int","default":0,"min":0,"max":8388608,"managed_by_autopilot":true,"requires_restart":false},
+            {"key":"mtproto_pool_size","label":"MTProto Standby Pool","group":"pool","kind":"int","default":2,"min":1,"max":4,"managed_by_autopilot":true,"requires_restart":false},
+            {"key":"zombie_pool_max_age_secs","label":"Zombie Pool Max Age s","group":"pool","kind":"int","default":0,"min":0,"max":300,"managed_by_autopilot":true,"requires_restart":false},
+            {"key":"dial_throttling","label":"Dial Throttling","group":"pool","kind":"bool","default":true,"managed_by_autopilot":true,"requires_restart":false},
+            {"key":"cf_proxy_enabled","label":"CF/Flowseal Uplink","group":"routing","kind":"bool","default":true,"managed_by_autopilot":false,"requires_restart":false},
+            {"key":"cf_user_domain","label":"Cloudflare Worker Домен","group":"routing","kind":"string","default":"","managed_by_autopilot":false,"requires_restart":false}
+        ]
+    });
+    schema.to_string()
+}
+
+pub fn build_engine_settings_json() -> String {
+    let mode = autopilot::get_auto_pilot_mode();
+    let user_domain = CFPROXY.read().user_domain.clone();
+    let settings = serde_json::json!({
+        "autopilot_mode": mode,
+        "autopilot_mode_name": autopilot::auto_pilot_mode_name(mode),
+        "worker_threads": REQUESTED_RUNTIME_THREADS.load(Ordering::Acquire),
+        "effective_worker_threads": effective_runtime_worker_threads(),
+        "tls_enabled": ws::is_tls_enabled(),
+        "tls_fingerprint": config::get_tls_fingerprint_profile(),
+        "tls_client_hello_split": ws::is_tls_client_hello_split_enabled(),
+        "tls_split_all_domains": config::is_tls_split_all_domains_enabled(),
+        "tls_split_mode": config::get_tls_split_mode_str(),
+        "tls_split_delay_ms": config::get_tls_split_delay_ms(),
+        "tls_record_fragment": config::is_tls_record_fragment_enabled(),
+        "tls_record_padding": ws::is_tls_record_padding_enabled(),
+        "doh_mode": config::get_doh_mode_str(),
+        "ws_http_fallback": config::is_ws_http_fallback_enabled(),
+        "socks5_uplink_mode": config::get_socks5_uplink_mode(),
+        "socks5_optimistic": SOCKS5_OPTIMISTIC_RESPONSE.load(Ordering::Relaxed),
+        "flowseal_per_dc_enabled": config::is_flowseal_per_dc_enabled(),
+        "media_cdn_stripe": config::is_media_cdn_stripe_enabled(),
+        "socks5_safe_media_handshake": config::is_socks5_safe_media_handshake_enabled(),
+        "media_gateway_mode": config::get_media_gateway_mode(),
+        "tcp_nodelay": TCP_NODELAY.load(Ordering::Relaxed),
+        "tcp_mss": config::get_tcp_mss_bytes(),
+        "socket_recv_buf": REQUESTED_RECV_BUF.load(Ordering::Relaxed),
+        "socket_send_buf": REQUESTED_SEND_BUF.load(Ordering::Relaxed),
+        "socket_buffer_ceiling": MAX_SOCKET_BUFFER_CEILING.load(Ordering::Relaxed),
+        "mtproto_pool_size": MTPROTO_STANDBY_PER_ACTIVE_SLOT_REQUESTED.load(Ordering::Relaxed),
+        "zombie_pool_max_age_secs": ZOMBIE_POOL_MAX_AGE_SECS.load(Ordering::Acquire),
+        "dial_throttling": config::is_dial_throttling_enabled(),
+        "battery_qos_level": BATTERY_QOS_LEVEL.load(Ordering::Relaxed),
+        "effective_qos_level": config::get_battery_qos_level(),
+        "cf_proxy_enabled": CFPROXY_ENABLED.load(Ordering::Relaxed),
+        "cf_user_domain": user_domain,
+    });
+    settings.to_string()
+}
+
+fn json_val_as_bool(v: &serde_json::Value) -> Option<bool> {
+    if let Some(b) = v.as_bool() {
+        Some(b)
+    } else if let Some(n) = v.as_i64() {
+        Some(n != 0)
+    } else if let Some(s) = v.as_str() {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "on" | "yes" => Some(true),
+            "0" | "false" | "off" | "no" => Some(false),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
+fn json_val_as_i64(v: &serde_json::Value) -> Option<i64> {
+    if let Some(n) = v.as_i64() {
+        Some(n)
+    } else if let Some(s) = v.as_str() {
+        s.trim().parse::<i64>().ok()
+    } else if let Some(b) = v.as_bool() {
+        Some(if b { 1 } else { 0 })
+    } else {
+        None
+    }
+}
+
+pub fn apply_engine_settings_json(json: &str) -> Result<usize, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| format!("invalid settings json: {e}"))?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "settings json must be an object".to_string())?;
+    let mut applied = 0usize;
+
+    // 1. Apply Auto-Pilot mode FIRST to preserve Single Authority before manual knobs.
+    if let Some(v) = obj.get("autopilot_mode") {
+        if let Some(m) = json_val_as_i64(v) {
+            SetAutoPilotMode(m as c_int);
+            applied += 1;
+        }
+    } else if let Some(v) = obj.get("autopilot_enabled") {
+        if let Some(b) = json_val_as_bool(v) {
+            SetAutoPilotEnabled(i32::from(b));
+            applied += 1;
+        }
+    }
+
+    if let Some(v) = obj.get("worker_threads") {
+        if let Some(n) = json_val_as_i64(v) {
+            let _ = SetRuntimeWorkerThreads(n as c_int);
+            applied += 1;
+        }
+    }
+    if let Some(v) = obj.get("battery_qos_level") {
+        if let Some(n) = json_val_as_i64(v) {
+            SetBatteryQoSLevel(n as c_int);
+            applied += 1;
+        }
+    }
+    if let Some(v) = obj.get("tls_enabled") {
+        if let Some(b) = json_val_as_bool(v) {
+            SetTlsEnabled(i32::from(b));
+            applied += 1;
+        }
+    }
+    if let Some(v) = obj.get("tls_fingerprint").and_then(|x| x.as_str()) {
+        if let Ok(cs) = CString::new(v.trim()) {
+            if unsafe { SetTlsFingerprintProfile(cs.as_ptr()) } == 0 {
+                applied += 1;
+            }
+        }
+    }
+    if let Some(v) = obj.get("tls_client_hello_split") {
+        if let Some(b) = json_val_as_bool(v) {
+            SetTlsClientHelloSplitEnabled(i32::from(b));
+            applied += 1;
+        }
+    }
+    if let Some(v) = obj.get("tls_split_all_domains") {
+        if let Some(b) = json_val_as_bool(v) {
+            SetTlsSplitAllDomainsEnabled(i32::from(b));
+            applied += 1;
+        }
+    }
+    if obj.contains_key("tls_split_mode")
+        || obj.contains_key("tls_split_delay_ms")
+        || obj.contains_key("tls_record_fragment")
+    {
+        let mode_str = obj
+            .get("tls_split_mode")
+            .and_then(|x| x.as_str())
+            .unwrap_or_else(|| config::get_tls_split_mode_str());
+        let delay = obj
+            .get("tls_split_delay_ms")
+            .and_then(json_val_as_i64)
+            .unwrap_or_else(|| config::get_tls_split_delay_ms() as i64);
+        let frag = obj
+            .get("tls_record_fragment")
+            .and_then(json_val_as_bool)
+            .unwrap_or_else(config::is_tls_record_fragment_enabled);
+        if let Ok(cs) = CString::new(mode_str.trim()) {
+            unsafe { SetTlsSplitOptions(cs.as_ptr(), delay as c_int, i32::from(frag)) };
+            applied += 1;
+        }
+    }
+    if let Some(v) = obj.get("tls_record_padding") {
+        if let Some(b) = json_val_as_bool(v) {
+            SetTlsRecordPaddingEnabled(i32::from(b));
+            applied += 1;
+        }
+    }
+    if let Some(v) = obj.get("ws_http_fallback") {
+        if let Some(b) = json_val_as_bool(v) {
+            SetWsHttpFallbackEnabled(i32::from(b));
+            applied += 1;
+        }
+    }
+    if let Some(v) = obj.get("doh_mode").and_then(|x| x.as_str()) {
+        if let Ok(cs) = CString::new(v.trim()) {
+            unsafe { SetDohMode(cs.as_ptr()) };
+            applied += 1;
+        }
+    }
+    if let Some(v) = obj.get("flowseal_per_dc_enabled") {
+        if let Some(b) = json_val_as_bool(v) {
+            SetFlowsealPerDcEnabled(i32::from(b));
+            applied += 1;
+        }
+    }
+    if let Some(v) = obj.get("socks5_uplink_mode") {
+        if let Some(n) = json_val_as_i64(v) {
+            SetSocks5UplinkMode(n as c_int);
+            applied += 1;
+        }
+    }
+    if let Some(v) = obj.get("socks5_optimistic") {
+        if let Some(b) = json_val_as_bool(v) {
+            SetSocks5Optimistic(i32::from(b));
+            applied += 1;
+        }
+    }
+    if let Some(v) = obj.get("media_cdn_stripe") {
+        if let Some(b) = json_val_as_bool(v) {
+            SetMediaCdnStripeEnabled(i32::from(b));
+            applied += 1;
+        }
+    }
+    if let Some(v) = obj.get("socks5_safe_media_handshake") {
+        if let Some(b) = json_val_as_bool(v) {
+            SetSocks5SafeMediaHandshakeEnabled(i32::from(b));
+            applied += 1;
+        }
+    }
+    if let Some(v) = obj.get("media_gateway_mode") {
+        if let Some(n) = json_val_as_i64(v) {
+            SetMediaGatewayMode(n as c_int);
+            applied += 1;
+        }
+    }
+    if let Some(v) = obj.get("tcp_nodelay") {
+        if let Some(b) = json_val_as_bool(v) {
+            SetTcpNoDelay(i32::from(b));
+            applied += 1;
+        }
+    }
+    if let Some(v) = obj.get("tcp_mss") {
+        if let Some(n) = json_val_as_i64(v) {
+            SetTcpMss(n as c_int);
+            applied += 1;
+        }
+    }
+    if let Some(v) = obj.get("socket_buffer_ceiling") {
+        if let Some(n) = json_val_as_i64(v) {
+            let _ = SetMaxSocketBufferCeiling(n as c_int);
+            applied += 1;
+        }
+    }
+    if obj.contains_key("socket_recv_buf") || obj.contains_key("socket_send_buf") {
+        let r = obj
+            .get("socket_recv_buf")
+            .and_then(json_val_as_i64)
+            .unwrap_or_else(|| REQUESTED_RECV_BUF.load(Ordering::Relaxed) as i64);
+        let s = obj
+            .get("socket_send_buf")
+            .and_then(json_val_as_i64)
+            .unwrap_or_else(|| REQUESTED_SEND_BUF.load(Ordering::Relaxed) as i64);
+        let _ = SetSocketBufferSizes(r as c_int, s as c_int);
+        applied += 1;
+    }
+    if let Some(v) = obj.get("mtproto_pool_size") {
+        if let Some(n) = json_val_as_i64(v) {
+            let _ = SetMtprotoStandbyPerActiveSlot(n as c_int);
+            applied += 1;
+        }
+    }
+    if let Some(v) = obj.get("zombie_pool_max_age_secs") {
+        if let Some(n) = json_val_as_i64(v) {
+            SetZombiePoolMaxAgeSecs(n as c_int);
+            applied += 1;
+        }
+    }
+    if let Some(v) = obj.get("dial_throttling") {
+        if let Some(b) = json_val_as_bool(v) {
+            SetDialThrottlingEnabled(i32::from(b));
+            applied += 1;
+        }
+    }
+    if obj.contains_key("cf_proxy_enabled") || obj.contains_key("cf_user_domain") {
+        let en = obj
+            .get("cf_proxy_enabled")
+            .and_then(json_val_as_bool)
+            .unwrap_or_else(|| CFPROXY_ENABLED.load(Ordering::Relaxed));
+        let dom = obj
+            .get("cf_user_domain")
+            .and_then(|x| x.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| CFPROXY.read().user_domain.clone());
+        if let Ok(cs) = CString::new(dom) {
+            unsafe { SetCfProxyConfig(i32::from(en), cs.as_ptr()) };
+            applied += 1;
+        }
+    }
+    Ok(applied)
+}
+
+#[no_mangle]
+pub extern "C" fn GetEngineSettingsSchemaJson() -> *mut c_char {
+    let json = build_engine_settings_schema_json();
+    CString::new(json).unwrap_or_default().into_raw()
+}
+
+#[no_mangle]
+pub extern "C" fn GetEngineSettingsJson() -> *mut c_char {
+    let json = build_engine_settings_json();
+    CString::new(json).unwrap_or_default().into_raw()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ApplyEngineSettingsJson(c_json: *const c_char) -> c_int {
+    if c_json.is_null() {
+        return -1;
+    }
+    let raw = cstr_to_string(c_json);
+    match apply_engine_settings_json(&raw) {
+        Ok(n) => n as c_int,
+        Err(e) => {
+            crate::lwarn!("ApplyEngineSettingsJson error: {}", e);
+            -1
+        }
+    }
 }
 
 #[no_mangle]
@@ -2401,6 +2814,68 @@ mod jni_bridge {
         _class: JClass,
     ) -> JBoolean {
         if IsAutoPilotEnabled() != 0 { 1 } else { 0 }
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_org_telegram_messenger_mirrly_MirrlyEngineController_nativeSetAutoPilotMode(
+        _env: JNIEnv,
+        _class: JClass,
+        mode: JInt,
+    ) {
+        SetAutoPilotMode(mode);
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_org_telegram_messenger_mirrly_MirrlyEngineController_nativeGetAutoPilotMode(
+        _env: JNIEnv,
+        _class: JClass,
+    ) -> JInt {
+        GetAutoPilotMode()
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_org_telegram_messenger_mirrly_MirrlyEngineController_nativeGetEngineSettingsSchemaJson(
+        env: JNIEnv,
+        _class: JClass,
+    ) -> JString {
+        let ptr = GetEngineSettingsSchemaJson();
+        if ptr.is_null() {
+            return jni_new_string(env, "{}");
+        }
+        let s = std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned();
+        FreeString(ptr);
+        jni_new_string(env, &s)
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_org_telegram_messenger_mirrly_MirrlyEngineController_nativeGetEngineSettingsJson(
+        env: JNIEnv,
+        _class: JClass,
+    ) -> JString {
+        let ptr = GetEngineSettingsJson();
+        if ptr.is_null() {
+            return jni_new_string(env, "{}");
+        }
+        let s = std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned();
+        FreeString(ptr);
+        jni_new_string(env, &s)
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_org_telegram_messenger_mirrly_MirrlyEngineController_nativeApplyEngineSettingsJson(
+        env: JNIEnv,
+        _class: JClass,
+        j_json: JString,
+    ) -> JInt {
+        if j_json.is_null() {
+            return -1;
+        }
+        let raw = jni_get_string(env, j_json);
+        let c_raw = match std::ffi::CString::new(raw) {
+            Ok(s) => s,
+            Err(_) => return -1,
+        };
+        ApplyEngineSettingsJson(c_raw.as_ptr())
     }
 
     #[no_mangle]

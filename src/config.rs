@@ -3,7 +3,7 @@ use parking_lot::{Mutex, RwLock};
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 // ---------------------------------------------------------------------------
 // Constants & Configuration
@@ -514,6 +514,31 @@ pub static DEVICE_TEMP_TENTHS_C: AtomicI32 = AtomicI32::new(0);
 pub static DEVICE_CURRENT_NOW_MA: AtomicI32 = AtomicI32::new(0);
 pub static DEVICE_HEAT_RATE_TENTHS_PER_MIN: AtomicI32 = AtomicI32::new(0);
 pub static DEVICE_IS_CHARGING: AtomicBool = AtomicBool::new(false);
+pub static LAST_HOST_POWER_TELEMETRY_MS: AtomicU64 = AtomicU64::new(0);
+pub static LAST_SYSFS_SAMPLE_MS: AtomicU64 = AtomicU64::new(0);
+/// `0 = none`, `1 = host`, `2 = sysfs_fallback`.
+pub static POWER_TELEMETRY_SOURCE: AtomicU8 = AtomicU8::new(0);
+
+const POWER_SOURCE_NONE: u8 = 0;
+const POWER_SOURCE_HOST: u8 = 1;
+const POWER_SOURCE_SYSFS: u8 = 2;
+
+#[inline]
+pub fn get_power_telemetry_source() -> &'static str {
+    match POWER_TELEMETRY_SOURCE.load(Ordering::Acquire) {
+        POWER_SOURCE_HOST => "host",
+        POWER_SOURCE_SYSFS => "sysfs_fallback",
+        _ => "none",
+    }
+}
+
+#[inline]
+fn now_unix_ms_config() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 const QOS_REASON_OK: u8 = 0;
 const QOS_REASON_THERMAL_MODERATE: u8 = 1;
@@ -795,6 +820,24 @@ pub fn set_device_power_telemetry(
     heat_rate_tenths_per_min: i32,
     is_charging: bool,
 ) {
+    LAST_HOST_POWER_TELEMETRY_MS.store(now_unix_ms_config(), Ordering::Release);
+    POWER_TELEMETRY_SOURCE.store(POWER_SOURCE_HOST, Ordering::Release);
+    apply_power_telemetry_sample(
+        thermal_status,
+        temp_tenths_c,
+        current_now_ma,
+        heat_rate_tenths_per_min,
+        is_charging,
+    );
+}
+
+fn apply_power_telemetry_sample(
+    thermal_status: i32,
+    temp_tenths_c: i32,
+    current_now_ma: i32,
+    heat_rate_tenths_per_min: i32,
+    is_charging: bool,
+) {
     let prev = get_battery_qos_level();
     let th = thermal_status.clamp(0, 6);
     let temp = temp_tenths_c.clamp(-400, 1200);
@@ -817,6 +860,109 @@ pub fn set_device_power_telemetry(
     }
 }
 
+#[cfg(any(target_os = "android", target_os = "linux"))]
+fn read_sysfs_i32(path: &str) -> Option<i32> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| s.trim().parse::<i32>().ok())
+}
+
+#[cfg(any(target_os = "android", target_os = "linux"))]
+fn sample_sysfs_power_telemetry() -> Option<(i32, i32, i32, bool)> {
+    let status_str = std::fs::read_to_string("/sys/class/power_supply/battery/status")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let is_charging = status_str == "charging" || status_str == "full";
+
+    let mut temp_tenths_c = read_sysfs_i32("/sys/class/power_supply/battery/temp").unwrap_or(0);
+    if temp_tenths_c > 1200 {
+        // Some OEM kernels expose millidegrees C in battery/temp.
+        temp_tenths_c /= 100;
+    }
+
+    let current_ma = if is_charging {
+        0
+    } else if let Some(raw_ua) = read_sysfs_i32("/sys/class/power_supply/battery/current_now") {
+        let abs_val = raw_ua.saturating_abs();
+        let ma = if abs_val > 25_000 { abs_val / 1000 } else { abs_val };
+        if status_str == "discharging" || raw_ua < 0 || abs_val > 50 {
+            ma
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+
+    // Fallback to highest valid CPU/SoC thermal zone if battery temp is unavailable.
+    let mut peak_zone_tenths = 0i32;
+    if let Ok(entries) = std::fs::read_dir("/sys/class/thermal") {
+        for entry in entries.flatten().take(32) {
+            let fname = entry.file_name();
+            let name = fname.to_string_lossy();
+            if !name.starts_with("thermal_zone") {
+                continue;
+            }
+            if let Ok(raw) = std::fs::read_to_string(entry.path().join("temp")) {
+                if let Ok(mv) = raw.trim().parse::<i32>() {
+                    let tenths = if mv > 2000 { mv / 100 } else if mv > 200 { mv / 10 } else { mv * 10 };
+                    if (150..=1100).contains(&tenths) {
+                        peak_zone_tenths = peak_zone_tenths.max(tenths);
+                    }
+                }
+            }
+        }
+    }
+    if temp_tenths_c <= 0 && peak_zone_tenths > 0 {
+        // SoC junction runs ~20-25 C warmer than battery skin; discount conservatively so
+        // SoC 55 C doesn't trip a 42 C battery limit prematurely.
+        temp_tenths_c = (peak_zone_tenths - 200).max(200);
+    }
+
+    if temp_tenths_c <= 0 && current_ma <= 0 && !is_charging {
+        return None;
+    }
+    let thermal_status = if peak_zone_tenths >= 850 || temp_tenths_c >= 430 {
+        4
+    } else if peak_zone_tenths >= 750 || temp_tenths_c >= 420 {
+        3
+    } else if peak_zone_tenths >= 650 || temp_tenths_c >= 390 {
+        2
+    } else {
+        0
+    };
+    Some((thermal_status, temp_tenths_c, current_ma, is_charging))
+}
+
+/// Lazily polls Linux/Android `sysfs` thermal & battery sensors ONLY during active traffic
+/// when the host app is not pushing `SetDevicePowerTelemetry`. Zero wakeups during sleep.
+pub fn maybe_refresh_autonomous_sysfs_telemetry() {
+    if !is_screen_on() {
+        return;
+    }
+    let now = now_unix_ms_config();
+    let last_host = LAST_HOST_POWER_TELEMETRY_MS.load(Ordering::Acquire);
+    if last_host > 0 && now.saturating_sub(last_host) < 30_000 {
+        return;
+    }
+    let prev_sysfs = LAST_SYSFS_SAMPLE_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(prev_sysfs) < 5_000 {
+        return;
+    }
+    if LAST_SYSFS_SAMPLE_MS
+        .compare_exchange(prev_sysfs, now, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    if let Some((th, temp_tenths, curr_ma, is_charging)) = sample_sysfs_power_telemetry() {
+        POWER_TELEMETRY_SOURCE.store(POWER_SOURCE_SYSFS, Ordering::Release);
+        apply_power_telemetry_sample(th, temp_tenths, curr_ma, 0, is_charging);
+    }
+}
+
 pub fn reset_runtime_thermal_state() {
     RUNTIME_THERMAL_EVALUATOR.lock().reset();
     RUNTIME_THERMAL_QOS_LEVEL.store(0, Ordering::Release);
@@ -826,6 +972,9 @@ pub fn reset_runtime_thermal_state() {
     DEVICE_CURRENT_NOW_MA.store(0, Ordering::Release);
     DEVICE_HEAT_RATE_TENTHS_PER_MIN.store(0, Ordering::Release);
     DEVICE_IS_CHARGING.store(false, Ordering::Release);
+    LAST_HOST_POWER_TELEMETRY_MS.store(0, Ordering::Release);
+    LAST_SYSFS_SAMPLE_MS.store(0, Ordering::Release);
+    POWER_TELEMETRY_SOURCE.store(POWER_SOURCE_NONE, Ordering::Release);
 }
 
 #[inline]
