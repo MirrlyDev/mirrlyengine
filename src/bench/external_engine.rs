@@ -320,6 +320,10 @@ pub fn run_mirrly_so_server(
                         let f: FnSetCfg = std::mem::transmute(p);
                         f(1, empty.as_ptr());
                     }
+                    if let Some(p) = lib.get_raw_sym("SetFlowsealPerDcEnabled") {
+                        let f: FnSetInt = std::mem::transmute(p);
+                        f(1);
+                    }
                     if let Some(p) = lib.get_raw_sym("SetTlsEnabled") {
                         let f: FnSetInt = std::mem::transmute(p);
                         f(1);
@@ -333,6 +337,10 @@ pub fn run_mirrly_so_server(
                     let rc = start(host.as_ptr(), port as c_int, c_dc.as_ptr(), c_sec.as_ptr(), 0);
                     if rc != 0 {
                         return Err(format!("StartProxy failed with rc={rc}"));
+                    }
+                    if let Some(p) = lib.get_raw_sym("WarmupWsPool") {
+                        let f: unsafe extern "C" fn() = std::mem::transmute(p);
+                        f();
                     }
                     let raw_port = lib
                         .get_raw_sym("GetMtprotoListenPort")
@@ -350,6 +358,8 @@ pub fn run_mirrly_so_server(
                         let dom = domain_opt.as_deref().unwrap_or("");
                         let c_dom = CString::new(dom).map_err(|_| "invalid FakeTLS domain")?;
                         f(c_dom.as_ptr());
+                    } else if domain_opt.is_some() {
+                        return Err("external C-FFI engine does not support ee FakeTLS secrets (missing SetFakeTlsDomain); use a dd secret".to_string());
                     }
                     let c_raw = CString::new(_raw_hex.as_str())
                         .map_err(|_| "invalid raw hex secret string")?;
@@ -446,7 +456,7 @@ fn resolve_secret_parts(
     secret_opt: Option<&str>,
 ) -> Result<(String, [u8; 16], String), String> {
     let default_sec = match proto {
-        ExternalProto::MtprotoFakeTls | ExternalProto::MtprotoLive => DEFAULT_FAKETLS_SECRET,
+        ExternalProto::MtprotoFakeTls => DEFAULT_FAKETLS_SECRET,
         _ => DEFAULT_PLAIN_SECRET,
     };
     let full = secret_opt
@@ -493,6 +503,7 @@ fn start_target(
     proto: ExternalProto,
     secret_full: &str,
     raw_secret_hex: &str,
+    domain: &str,
     upstream_addr: Option<SocketAddr>,
 ) -> Result<RunningTarget, String> {
     match target {
@@ -622,6 +633,7 @@ fn start_target(
                 .replace("{port}", &port.to_string())
                 .replace("{secret}", secret_full)
                 .replace("{raw_secret}", raw_secret_hex)
+                .replace("{domain}", domain)
                 .replace("{upstream_port}", &up_port_str)
                 .replace("{upstream_addr}", &up_addr_str);
             let tokens = split_command_line(&expanded)?;
@@ -684,6 +696,36 @@ fn start_target(
     }
 }
 
+fn preflight_socks5_ready(
+    proxy_addr: SocketAddr,
+    auth: Option<&(String, String)>,
+) -> Result<(), String> {
+    let mut tcp = TcpStream::connect_timeout(&proxy_addr, Duration::from_millis(800))
+        .map_err(|e| format!("SOCKS5 preflight connect {proxy_addr} failed: {e}"))?;
+    tcp.set_nodelay(true).ok();
+    tcp.set_read_timeout(Some(Duration::from_millis(800))).ok();
+    tcp.set_write_timeout(Some(Duration::from_millis(800))).ok();
+    let greet: &[u8] = if auth.is_some() {
+        &[0x05, 0x02, 0x00, 0x02]
+    } else {
+        &[0x05, 0x01, 0x00]
+    };
+    tcp.write_all(greet).map_err(|_| {
+        format!("proxy on {proxy_addr} closed SOCKS5 greeting (it may be running in MTProto mode)")
+    })?;
+    let mut rep = [0u8; 2];
+    tcp.read_exact(&mut rep).map_err(|_| {
+        format!("proxy on {proxy_addr} did not respond to SOCKS5 greeting (it may be running in MTProto mode)")
+    })?;
+    if rep[0] != 0x05 {
+        return Err(format!(
+            "proxy on {proxy_addr} did not respond to SOCKS5 greeting (got 0x{:02x})",
+            rep[0]
+        ));
+    }
+    Ok(())
+}
+
 fn socks5_connect_with_auth(
     proxy_addr: SocketAddr,
     target: SocketAddr,
@@ -696,8 +738,8 @@ fn socks5_connect_with_auth(
         let mut tcp =
             TcpStream::connect(proxy_addr).map_err(|e| format!("connect socks5: {e}"))?;
         tcp.set_nodelay(true).ok();
-        tcp.set_read_timeout(Some(Duration::from_secs(4))).ok();
-        tcp.set_write_timeout(Some(Duration::from_secs(4))).ok();
+        tcp.set_read_timeout(Some(Duration::from_millis(1500))).ok();
+        tcp.set_write_timeout(Some(Duration::from_millis(1500))).ok();
         tcp.write_all(&[0x05, 0x01, 0x00])
             .map_err(|e| format!("socks5 greet: {e}"))?;
         let mut rep = [0u8; 2];
@@ -707,13 +749,15 @@ fn socks5_connect_with_auth(
             return Err(format!("unexpected socks5 method reply: {rep:?}"));
         }
         send_socks5_connect(&mut tcp, target)?;
+        tcp.set_read_timeout(Some(Duration::from_secs(4))).ok();
+        tcp.set_write_timeout(Some(Duration::from_secs(4))).ok();
         return Ok(tcp);
     };
 
     let mut tcp = TcpStream::connect(proxy_addr).map_err(|e| format!("connect socks5: {e}"))?;
     tcp.set_nodelay(true).ok();
-    tcp.set_read_timeout(Some(Duration::from_secs(4))).ok();
-    tcp.set_write_timeout(Some(Duration::from_secs(4))).ok();
+    tcp.set_read_timeout(Some(Duration::from_millis(1500))).ok();
+    tcp.set_write_timeout(Some(Duration::from_millis(1500))).ok();
     tcp.write_all(&[0x05, 0x02, 0x00, 0x02])
         .map_err(|e| format!("socks5 auth greet: {e}"))?;
     let mut m_rep = [0u8; 2];
@@ -746,6 +790,8 @@ fn socks5_connect_with_auth(
         return Err(format!("socks5 unsupported auth method {}", m_rep[1]));
     }
     send_socks5_connect(&mut tcp, target)?;
+    tcp.set_read_timeout(Some(Duration::from_secs(4))).ok();
+    tcp.set_write_timeout(Some(Duration::from_secs(4))).ok();
     Ok(tcp)
 }
 
@@ -1587,8 +1633,45 @@ pub fn run_external_engine_benchmark(
         opts.proto,
         &secret_full,
         &raw_secret_hex,
+        &domain,
         upstream_hint,
     )?;
+
+    if opts.proto == ExternalProto::Socks5 {
+        if let Err(err) = preflight_socks5_ready(running.addr, opts.socks_auth.as_ref()) {
+            drop(running._guard);
+            for (addr, stop) in echo_addrs.into_iter().zip(echo_stops) {
+                stop.store(true, Ordering::Release);
+                let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(50));
+            }
+            return Err(err);
+        }
+    }
+
+    let live_use_faketls = secret_full.to_ascii_lowercase().starts_with("ee");
+    if opts.proto == ExternalProto::MtprotoLive {
+        let warm_deadline = Instant::now() + Duration::from_millis(3200);
+        for _ in 0..3 {
+            if Instant::now() >= warm_deadline {
+                break;
+            }
+            if let Ok(mut c) =
+                MtprotoConn::connect(running.addr, 2, live_use_faketls, &secret_16, &domain)
+            {
+                let mut nonce = [0u8; 16];
+                rand::thread_rng().fill_bytes(&mut nonce);
+                let req = encode_req_pq_multi(&nonce);
+                let mut r = Vec::new();
+                if c.send_intermediate_frame(&req).is_ok()
+                    && c.recv_intermediate_frame(&mut r).is_ok()
+                    && verify_res_pq_packet(&r, &nonce).is_ok()
+                {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
 
     let hw_start = capture_device_hardware_snapshot();
     let t_start = Instant::now();

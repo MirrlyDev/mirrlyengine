@@ -405,8 +405,8 @@ pub(crate) fn socks5_connect_local(proxy_port: u16, target: SocketAddr) -> Resul
     let mut tcp = TcpStream::connect(("127.0.0.1", proxy_port))
         .map_err(|e| format!("connect socks5: {e}"))?;
     tcp.set_nodelay(true).ok();
-    tcp.set_read_timeout(Some(Duration::from_secs(3))).ok();
-    tcp.set_write_timeout(Some(Duration::from_secs(3))).ok();
+    tcp.set_read_timeout(Some(Duration::from_millis(1500))).ok();
+    tcp.set_write_timeout(Some(Duration::from_millis(1500))).ok();
 
     tcp.write_all(&[0x05, 0x01, 0x00])
         .map_err(|e| format!("socks5 greet: {e}"))?;
@@ -442,6 +442,8 @@ pub(crate) fn socks5_connect_local(proxy_port: u16, target: SocketAddr) -> Resul
     if rep[1] != 0x00 {
         return Err(format!("socks5 connect failed code {}", rep[1]));
     }
+    tcp.set_read_timeout(Some(Duration::from_secs(3))).ok();
+    tcp.set_write_timeout(Some(Duration::from_secs(3))).ok();
     Ok(tcp)
 }
 
@@ -1146,10 +1148,18 @@ pub fn run_external_binary_worker(
     ffi.run_cffi_lifecycle_audit()?;
 
     let mode_norm = cfg.mode.trim().to_ascii_lowercase();
-    let supports_internal =
+    let has_bench_syms =
         ffi.start_benchmark.is_some() && ffi.get_benchmark_status_json.is_some() && ffi.free_string.is_some();
+    let bench_disabled = if let Some(status_fn) = ffi.get_benchmark_status_json {
+        ffi.take_c_string(status_fn)
+            .map(|s| s.contains("\"disabled\""))
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    let supports_internal = has_bench_syms && !bench_disabled;
     let force_blackbox = mode_norm == "proxy_thermal_audit" || mode_norm == "blackbox_thermal";
-    let meta = BinaryArtifactMeta {
+    let mut meta = BinaryArtifactMeta {
         path: crate::bench::sanitize_artifact_display_path(&bin_path.to_string_lossy()),
         sha256,
         harness_mode: if force_blackbox {
@@ -1179,7 +1189,10 @@ pub fn run_external_binary_worker(
     let hw_before = capture_device_hardware_snapshot();
     let rc = unsafe { start_fn(c_cfg.as_ptr()) };
     if rc != 0 {
-        return Err(format!("StartEngineBenchmark returned {rc}"));
+        // Production builds compiled without bench-runner return -1; fall back to C-FFI blackbox audit.
+        meta.supports_internal_bench = false;
+        meta.harness_mode = "blackbox_ffi".to_string();
+        return run_blackbox_ffi_fallback(&ffi, cfg, meta);
     }
 
     let wait_budget = cfg
