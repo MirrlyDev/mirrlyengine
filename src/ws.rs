@@ -3730,18 +3730,26 @@ pub async fn ws_connect_happy_eyeballs_split_with_tls(
         }
     }
 
-    // Deterministic Loser Cancellation (Structured Concurrency)
+    // Deterministic Loser Cancellation without blocking the winner's hot return path.
     cancel_token.cancel();
     for t in &tasks {
         t.abort();
     }
-    for t in tasks {
-        let _ = tokio::time::timeout(Duration::from_millis(500), t).await;
-    }
-
-    // Drain and close any runner-up websockets that completed around the same time
-    while let Ok((extra_ws, _)) = winner_rx.try_recv() {
-        let _ = extra_ws.close().await;
+    if !tasks.is_empty() {
+        tokio::spawn(async move {
+            for t in tasks {
+                let _ = tokio::time::timeout(Duration::from_millis(500), t).await;
+            }
+            while let Ok((extra_ws, _)) = winner_rx.try_recv() {
+                let _ = extra_ws.close().await;
+            }
+        });
+    } else {
+        while let Ok((extra_ws, _)) = winner_rx.try_recv() {
+            tokio::spawn(async move {
+                let _ = extra_ws.close().await;
+            });
+        }
     }
 
     winner.ok_or(last_error)

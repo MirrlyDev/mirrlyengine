@@ -1313,6 +1313,32 @@ pub const CFPROXY_DOMAINS_URL: &str =
 
 // MTProto proxy secret (empty until explicitly configured via SetSecret / StartProxy)
 pub static PROXY_SECRET: Lazy<RwLock<String>> = Lazy::new(|| RwLock::new(String::new()));
+static PROXY_SECRET_DECODED_16: Lazy<RwLock<Option<[u8; 16]>>> = Lazy::new(|| RwLock::new(None));
+
+#[inline]
+fn decode_secret16_from_hex(hex_str: &str) -> Option<[u8; 16]> {
+    let bytes = hex::decode(hex_str).ok()?;
+    if bytes.len() >= 17 && (bytes[0] == 0xee || bytes[0] == 0xdd) {
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&bytes[1..17]);
+        Some(out)
+    } else if bytes.len() >= 16 {
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&bytes[..16]);
+        Some(out)
+    } else {
+        None
+    }
+}
+
+#[inline]
+pub fn get_proxy_secret_bytes16() -> Option<[u8; 16]> {
+    if let Some(arr) = *PROXY_SECRET_DECODED_16.read() {
+        return Some(arr);
+    }
+    let hex_str = PROXY_SECRET.read();
+    decode_secret16_from_hex(&hex_str)
+}
 
 pub const DEFAULT_FAKETLS_DOMAIN: &str = "www.google.com";
 
@@ -1393,6 +1419,8 @@ pub fn parse_proxy_secret_input(raw: &str) -> Option<(String, Option<String>)> {
 }
 
 pub fn apply_parsed_proxy_secret(secret_hex: String, domain: Option<String>) {
+    let decoded = decode_secret16_from_hex(&secret_hex);
+    *PROXY_SECRET_DECODED_16.write() = decoded;
     *PROXY_SECRET.write() = secret_hex;
     set_faketls_domain(domain.as_deref().unwrap_or(DEFAULT_FAKETLS_DOMAIN));
 }
@@ -2004,6 +2032,7 @@ mod secret_tests {
 
     impl Drop for SecretTestGuard {
         fn drop(&mut self) {
+            *PROXY_SECRET_DECODED_16.write() = decode_secret16_from_hex(&self.prev_secret);
             *PROXY_SECRET.write() = self.prev_secret.clone();
             *FAKETLS_DOMAIN.write() = self.prev_domain.clone();
         }

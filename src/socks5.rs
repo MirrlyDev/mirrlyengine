@@ -6,7 +6,7 @@ use byteorder::{ByteOrder, LittleEndian};
 use once_cell::sync::Lazy;
 use sha2::Digest;
 use std::collections::{HashMap, VecDeque};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -61,16 +61,30 @@ async fn read_exact_bounded(
     }
 }
 
-async fn dial_direct_tcp(target: &str, timeout: Duration) -> Option<TcpStream> {
+async fn dial_direct_tcp_addr(addr: SocketAddr, timeout: Duration) -> Option<TcpStream> {
+    if addr.ip().is_loopback() {
+        return match tokio::time::timeout(timeout, TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => {
+                let _ = stream.set_nodelay(true);
+                Some(stream)
+            }
+            _ => None,
+        };
+    }
+    let filtered = crate::network_profile::filter_ip_family(vec![addr.ip()]);
+    let target_ip = filtered.into_iter().next().unwrap_or(addr.ip());
+    crate::ws::connect_outbound_tcp(&SocketAddr::new(target_ip, addr.port()), timeout)
+        .await
+        .ok()
+}
+
+async fn dial_direct_tcp_host(host: &str, port: u16, timeout: Duration) -> Option<TcpStream> {
     let deadline = tokio::time::Instant::now() + timeout;
-    let addrs: Vec<std::net::SocketAddr> = if let Ok(sa) = target.parse() {
-        vec![sa]
-    } else {
-        match tokio::time::timeout(timeout, tokio::net::lookup_host(target)).await {
+    let addrs: Vec<std::net::SocketAddr> =
+        match tokio::time::timeout(timeout, tokio::net::lookup_host((host, port))).await {
             Ok(Ok(iter)) => iter.collect(),
             _ => return None,
-        }
-    };
+        };
     if addrs.is_empty() {
         return None;
     }
@@ -82,14 +96,13 @@ async fn dial_direct_tcp(target: &str, timeout: Duration) -> Option<TcpStream> {
     } else {
         filtered_ips
     };
-    let port = addrs[0].port();
     for ip in candidate_ips {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             break;
         }
         let addr = std::net::SocketAddr::new(ip, port);
-        if let Ok(stream) = crate::ws::connect_outbound_tcp(&addr, remaining).await {
+        if let Some(stream) = dial_direct_tcp_addr(addr, remaining).await {
             return Some(stream);
         }
     }
@@ -162,8 +175,9 @@ async fn handle_socks5_client(
     if num_methods == 0 || num_methods > 255 {
         return;
     }
-    let mut methods = vec![0u8; num_methods];
-    if !read_exact_bounded(&mut client, &mut methods, &cancel, Duration::from_secs(5)).await {
+    let mut methods_buf = [0u8; 256];
+    let methods = &mut methods_buf[..num_methods];
+    if !read_exact_bounded(&mut client, methods, &cancel, Duration::from_secs(5)).await {
         return;
     }
 
@@ -201,8 +215,9 @@ async fn handle_socks5_client(
             return;
         }
         let ulen = auth_ver_ulen[1] as usize;
-        let mut uname_buf = vec![0u8; ulen];
-        if !read_exact_bounded(&mut client, &mut uname_buf, &cancel, Duration::from_secs(5)).await {
+        let mut uname_stack = [0u8; 256];
+        let uname_buf = &mut uname_stack[..ulen];
+        if !read_exact_bounded(&mut client, uname_buf, &cancel, Duration::from_secs(5)).await {
             return;
         }
 
@@ -211,12 +226,13 @@ async fn handle_socks5_client(
             return;
         }
         let plen = plen_buf[0] as usize;
-        let mut pass_buf = vec![0u8; plen];
-        if !read_exact_bounded(&mut client, &mut pass_buf, &cancel, Duration::from_secs(5)).await {
+        let mut pass_stack = [0u8; 256];
+        let pass_buf = &mut pass_stack[..plen];
+        if !read_exact_bounded(&mut client, pass_buf, &cancel, Duration::from_secs(5)).await {
             return;
         }
 
-        if constant_time_auth_verify(&uname_buf, expected_user.as_bytes(), &pass_buf, expected_pass.as_bytes()) {
+        if constant_time_auth_verify(uname_buf, expected_user.as_bytes(), pass_buf, expected_pass.as_bytes()) {
             if client.write_all(&[0x01, 0x00]).await.is_err() {
                 return;
             }
@@ -230,34 +246,32 @@ async fn handle_socks5_client(
             let _ = client.write_all(&[0x01, 0xFF]).await;
             return;
         }
-    } else {
-        if methods.contains(&0x00) {
-            if client.write_all(&[0x05, 0x00]).await.is_err() {
-                return;
-            }
-        } else if methods.contains(&0x02) {
-            if client.write_all(&[0x05, 0x02]).await.is_err() {
-                return;
-            }
-            let mut auth_ver_ulen = [0u8; 2];
-            if !read_exact_bounded(&mut client, &mut auth_ver_ulen, &cancel, Duration::from_secs(5)).await {
-                return;
-            }
-            let ulen = auth_ver_ulen[1] as usize;
-            let mut uname_buf = vec![0u8; ulen];
-            if !read_exact_bounded(&mut client, &mut uname_buf, &cancel, Duration::from_secs(5)).await { return; }
-            let mut plen_buf = [0u8; 1];
-            if !read_exact_bounded(&mut client, &mut plen_buf, &cancel, Duration::from_secs(5)).await { return; }
-            let plen = plen_buf[0] as usize;
-            let mut pass_buf = vec![0u8; plen];
-            if !read_exact_bounded(&mut client, &mut pass_buf, &cancel, Duration::from_secs(5)).await { return; }
-            if client.write_all(&[0x01, 0x00]).await.is_err() {
-                return;
-            }
-        } else {
-            let _ = client.write_all(&[0x05, 0xFF]).await;
+    } else if methods.contains(&0x00) {
+        if client.write_all(&[0x05, 0x00]).await.is_err() {
             return;
         }
+    } else if methods.contains(&0x02) {
+        if client.write_all(&[0x05, 0x02]).await.is_err() {
+            return;
+        }
+        let mut auth_ver_ulen = [0u8; 2];
+        if !read_exact_bounded(&mut client, &mut auth_ver_ulen, &cancel, Duration::from_secs(5)).await {
+            return;
+        }
+        let ulen = auth_ver_ulen[1] as usize;
+        let mut uname_stack = [0u8; 256];
+        if !read_exact_bounded(&mut client, &mut uname_stack[..ulen], &cancel, Duration::from_secs(5)).await { return; }
+        let mut plen_buf = [0u8; 1];
+        if !read_exact_bounded(&mut client, &mut plen_buf, &cancel, Duration::from_secs(5)).await { return; }
+        let plen = plen_buf[0] as usize;
+        let mut pass_stack = [0u8; 256];
+        if !read_exact_bounded(&mut client, &mut pass_stack[..plen], &cancel, Duration::from_secs(5)).await { return; }
+        if client.write_all(&[0x01, 0x00]).await.is_err() {
+            return;
+        }
+    } else {
+        let _ = client.write_all(&[0x05, 0xFF]).await;
+        return;
     }
 
     // 2. Request details
@@ -283,31 +297,37 @@ async fn handle_socks5_client(
         return;
     }
 
-    let target_host = match req_hdr[3] {
+    enum ParsedTarget {
+        Ip(IpAddr),
+        Domain(String),
+    }
+
+    let parsed_target = match req_hdr[3] {
         0x01 => {
             let mut ip = [0u8; 4];
             if !read_exact_bounded(&mut client, &mut ip, &cancel, Duration::from_secs(5)).await {
                 return;
             }
-            Ipv4Addr::from(ip).to_string()
+            ParsedTarget::Ip(IpAddr::V4(Ipv4Addr::from(ip)))
         }
         0x03 => {
             let mut len = [0u8; 1];
             if !read_exact_bounded(&mut client, &mut len, &cancel, Duration::from_secs(5)).await {
                 return;
             }
-            let mut domain = vec![0u8; len[0] as usize];
-            if !read_exact_bounded(&mut client, &mut domain, &cancel, Duration::from_secs(5)).await {
+            let dlen = len[0] as usize;
+            let mut domain_stack = [0u8; 256];
+            if !read_exact_bounded(&mut client, &mut domain_stack[..dlen], &cancel, Duration::from_secs(5)).await {
                 return;
             }
-            String::from_utf8_lossy(&domain).to_string()
+            ParsedTarget::Domain(String::from_utf8_lossy(&domain_stack[..dlen]).into_owned())
         }
         0x04 => {
             let mut ip = [0u8; 16];
             if !read_exact_bounded(&mut client, &mut ip, &cancel, Duration::from_secs(5)).await {
                 return;
             }
-            Ipv6Addr::from(ip).to_string()
+            ParsedTarget::Ip(IpAddr::V6(Ipv6Addr::from(ip)))
         }
         _ => {
             let _ = client
@@ -322,13 +342,11 @@ async fn handle_socks5_client(
         return;
     }
     let target_port = u16::from_be_bytes(port_buf);
-    let target_addr = if target_host.contains(':') && !target_host.starts_with('[') {
-        format!("[{}]:{}", target_host, target_port)
-    } else {
-        format!("{}:{}", target_host, target_port)
-    };
 
-    let is_tg = is_telegram_host(&target_host);
+    let is_tg = match &parsed_target {
+        ParsedTarget::Ip(ip) => is_telegram_ip(*ip),
+        ParsedTarget::Domain(dom) => is_telegram_host(dom),
+    };
 
     // -- Non-Telegram Host: Direct TCP passthrough --
     if !is_tg {
@@ -336,15 +354,21 @@ async fn handle_socks5_client(
             let _ = client.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
             return;
         }
-        ldebug!("SOCKS5 passthrough for non-Telegram target {}", target_addr);
-        let dial_res = dial_direct_tcp(&target_addr, Duration::from_millis(3000)).await;
-        let remote = match dial_res {
-            Some(stream) => {
-                set_sock_opts(&stream);
-                stream
+        let dial_res = match &parsed_target {
+            ParsedTarget::Ip(ip) => {
+                let addr = SocketAddr::new(*ip, target_port);
+                ldebug!("SOCKS5 passthrough for non-Telegram target {}", addr);
+                dial_direct_tcp_addr(addr, Duration::from_millis(3000)).await
             }
+            ParsedTarget::Domain(dom) => {
+                ldebug!("SOCKS5 passthrough for non-Telegram target {}:{}", dom, target_port);
+                dial_direct_tcp_host(dom, target_port, Duration::from_millis(3000)).await
+            }
+        };
+        let remote = match dial_res {
+            Some(stream) => stream,
             None => {
-                lwarn!("SOCKS5 passthrough connection failed for {}", target_addr);
+                lwarn!("SOCKS5 passthrough connection failed on port {}", target_port);
                 let _ = client.write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
                 return;
             }
@@ -354,9 +378,14 @@ async fn handle_socks5_client(
             return;
         }
 
-        bridge_socks5_stream(client, remote, vec![], cancel).await;
+        bridge_socks5_tcp(client, remote, cancel).await;
         return;
     }
+
+    let target_host = match parsed_target {
+        ParsedTarget::Ip(ip) => ip.to_string(),
+        ParsedTarget::Domain(dom) => dom,
+    };
 
     // Apply configured TCP_NODELAY option (default false = Nagle enabled)
     let _ = client.set_nodelay(TCP_NODELAY.load(Ordering::Relaxed));
@@ -830,48 +859,53 @@ async fn handle_socks5_telegram_client<F, Fut>(
 
 
 
+#[inline]
+pub fn is_telegram_ip(ip: IpAddr) -> bool {
+    if crate::config::lookup_telegram_dc_ip(ip).is_some() {
+        return true;
+    }
+    match ip {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            // 149.154.160.0/20: 149.154.(160..=175).*
+            if octets[0] == 149 && octets[1] == 154 && (octets[2] >= 160 && octets[2] <= 175) {
+                return true;
+            }
+            // 91.108.0.0/16: 91.108.*.*
+            if octets[0] == 91 && octets[1] == 108 {
+                return true;
+            }
+            // 91.105.192.0/23: 91.105.(192..=193).*
+            if octets[0] == 91 && octets[1] == 105 && (octets[2] == 192 || octets[2] == 193) {
+                return true;
+            }
+            // 185.76.151.0/24: 185.76.151.*
+            if octets[0] == 185 && octets[1] == 76 && octets[2] == 151 {
+                return true;
+            }
+            // 95.161.64.0/20: 95.161.(64..=79).*
+            if octets[0] == 95 && octets[1] == 161 && (octets[2] >= 64 && octets[2] <= 79) {
+                return true;
+            }
+            // 194.221.248.0/21: 194.221.(248..=255).*
+            if octets[0] == 194 && octets[1] == 221 && octets[2] >= 248 {
+                return true;
+            }
+            false
+        }
+        IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            (seg[0] == 0x2001 && seg[1] == 0x067c && seg[2] == 0x04e8)
+                || (seg[0] == 0x2001 && seg[1] == 0x0b28 && (0xf23c..=0xf23f).contains(&seg[2]))
+                || (seg[0] == 0x2a0a && (0xf280..=0xf287).contains(&seg[1]))
+        }
+    }
+}
+
 pub fn is_telegram_host(host: &str) -> bool {
     let trimmed = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
     if let Ok(ip) = trimmed.parse::<IpAddr>() {
-        if crate::config::lookup_telegram_dc_ip(ip).is_some() {
-            return true;
-        }
-        return match ip {
-            IpAddr::V4(v4) => {
-                let octets = v4.octets();
-                // 149.154.160.0/20: 149.154.(160..=175).*
-                if octets[0] == 149 && octets[1] == 154 && (octets[2] >= 160 && octets[2] <= 175) {
-                    return true;
-                }
-                // 91.108.0.0/16: 91.108.*.*
-                if octets[0] == 91 && octets[1] == 108 {
-                    return true;
-                }
-                // 91.105.192.0/23: 91.105.(192..=193).*
-                if octets[0] == 91 && octets[1] == 105 && (octets[2] == 192 || octets[2] == 193) {
-                    return true;
-                }
-                // 185.76.151.0/24: 185.76.151.*
-                if octets[0] == 185 && octets[1] == 76 && octets[2] == 151 {
-                    return true;
-                }
-                // 95.161.64.0/20: 95.161.(64..=79).*
-                if octets[0] == 95 && octets[1] == 161 && (octets[2] >= 64 && octets[2] <= 79) {
-                    return true;
-                }
-                // 194.221.248.0/21: 194.221.(248..=255).*
-                if octets[0] == 194 && octets[1] == 221 && octets[2] >= 248 {
-                    return true;
-                }
-                false
-            }
-            IpAddr::V6(v6) => {
-                let seg = v6.segments();
-                (seg[0] == 0x2001 && seg[1] == 0x067c && seg[2] == 0x04e8)
-                    || (seg[0] == 0x2001 && seg[1] == 0x0b28 && (0xf23c..=0xf23f).contains(&seg[2]))
-                    || (seg[0] == 0x2a0a && (0xf280..=0xf287).contains(&seg[1]))
-            }
-        };
+        return is_telegram_ip(ip);
     }
 
     trimmed == "telegram.org"
@@ -2548,6 +2582,84 @@ pub async fn bridge_socks5_ws_isolated(
 
 
 
+async fn copy_half_tcp(
+    mut reader: tokio::net::tcp::OwnedReadHalf,
+    mut writer: tokio::net::tcp::OwnedWriteHalf,
+    buf_sz: usize,
+    cancel: CancellationToken,
+) -> u64 {
+    let mut buf = vec![0u8; buf_sz];
+    let mut total: u64 = 0;
+    loop {
+        let n = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            res = reader.read(&mut buf) => match res {
+                Ok(0) => {
+                    let _ = writer.shutdown().await;
+                    break;
+                }
+                Ok(n) => n,
+                Err(_) => {
+                    cancel.cancel();
+                    break;
+                }
+            }
+        };
+        let mut filled = n;
+        while filled < buf.len() {
+            match reader.try_read(&mut buf[filled..]) {
+                Ok(0) | Err(_) => break,
+                Ok(more) => filled += more,
+            }
+        }
+        if tokio::select! {
+            biased;
+            _ = cancel.cancelled() => true,
+            res = writer.write_all(&buf[..filled]) => res.is_err(),
+        } {
+            cancel.cancel();
+            break;
+        }
+        total = total.saturating_add(filled as u64);
+    }
+    total
+}
+
+/// Concurrent multi-core TCP-to-TCP SOCKS5 passthrough bridge.
+/// Splits read and write halves onto independent Tokio tasks with QoS/platform-tuned buffers
+/// (`32 KiB` QoS>=2, `64 KiB` mobile, `128 KiB` desktop) so upload and download scale across workers.
+pub async fn bridge_socks5_tcp(
+    client: TcpStream,
+    upstream: TcpStream,
+    cancel_token: CancellationToken,
+) {
+    let buf_sz = if crate::config::get_battery_qos_level() >= 2 {
+        32 * 1024
+    } else if cfg!(any(target_os = "android", target_os = "ios")) {
+        64 * 1024
+    } else {
+        128 * 1024
+    };
+
+    let child_cancel = cancel_token.child_token();
+    let (c_read, c_write) = client.into_split();
+    let (u_read, u_write) = upstream.into_split();
+
+    let down_handle = spawn_task(copy_half_tcp(u_read, c_write, buf_sz, child_cancel.clone()));
+    let up_b = copy_half_tcp(c_read, u_write, buf_sz, child_cancel.clone()).await;
+    let down_b = down_handle.await.unwrap_or(0);
+
+    if up_b > 0 {
+        STATS.bytes_up.fetch_add(up_b as i64, Ordering::Relaxed);
+        STATS.socks5_bytes_up.fetch_add(up_b as i64, Ordering::Relaxed);
+    }
+    if down_b > 0 {
+        STATS.bytes_down.fetch_add(down_b as i64, Ordering::Relaxed);
+        STATS.socks5_bytes_down.fetch_add(down_b as i64, Ordering::Relaxed);
+    }
+}
+
 pub async fn bridge_socks5_stream<S>(
     mut client: TcpStream,
     mut upstream: S,
@@ -2647,9 +2759,68 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn test_bridge_socks5_tcp_bidirectional_parallel() {
+        let client_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client_listener.local_addr().unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+
+        let (c_res, s_res) = tokio::join!(
+            tokio::net::TcpStream::connect(client_addr),
+            client_listener.accept(),
+        );
+        let client_app = c_res.unwrap();
+        let (proxy_client_side, _) = s_res.unwrap();
+
+        let (u_res, us_res) = tokio::join!(
+            tokio::net::TcpStream::connect(upstream_addr),
+            upstream_listener.accept(),
+        );
+        let proxy_upstream_side = u_res.unwrap();
+        let (upstream_app, _) = us_res.unwrap();
+
+        let cancel = CancellationToken::new();
+        let bridge_handle = tokio::spawn(bridge_socks5_tcp(
+            proxy_client_side,
+            proxy_upstream_side,
+            cancel,
+        ));
+
+        let payload_up = vec![0xABu8; 96 * 1024];
+        let payload_down = vec![0xCDu8; 96 * 1024];
+
+        let mut got_up = vec![0u8; payload_up.len()];
+        let mut got_down = vec![0u8; payload_down.len()];
+        let (mut c_r, mut c_w) = client_app.into_split();
+        let (mut u_r, mut u_w) = upstream_app.into_split();
+
+        let (w1, r1, w2, r2) = tokio::join!(
+            c_w.write_all(&payload_up),
+            u_r.read_exact(&mut got_up),
+            u_w.write_all(&payload_down),
+            c_r.read_exact(&mut got_down),
+        );
+        w1.unwrap();
+        r1.unwrap();
+        w2.unwrap();
+        r2.unwrap();
+        assert_eq!(got_up, payload_up);
+        assert_eq!(got_down, payload_down);
+
+        c_w.shutdown().await.unwrap();
+        u_w.shutdown().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), bridge_handle)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
     #[test]
     fn test_is_telegram_host_classification() {
         assert!(is_telegram_host("149.154.167.50"));
+        assert!(!is_telegram_ip("127.0.0.1".parse().unwrap()));
+        assert!(is_telegram_ip("149.154.167.50".parse().unwrap()));
         assert!(is_telegram_host("91.108.56.100"));
         assert!(is_telegram_host("91.105.192.100"));
         assert!(is_telegram_host("185.76.151.10"));

@@ -39,7 +39,7 @@ fn print_help() {
            --engine <spec>                             Benchmark any proxy engine in an isolated PID\n\
            --engine-a <spec>                           Engine A spec for head-to-head cross-engine comparison\n\
            --engine-b <spec>                           Engine B spec for head-to-head cross-engine comparison\n\
-           --proto <socks5|mtproto|mtproto-faketls|mtproto-live>\n\
+           --proto <socks5|socks5-live|mtproto|mtproto-faketls|mtproto-live>\n\
                                                        Protocol driver for --engine (default: socks5)\n\
            --secret <hex>                              MTProto dd/ee secret hex for --engine\n\
            --socks-auth <user:pass>                    Optional SOCKS5 credentials for --engine\n\

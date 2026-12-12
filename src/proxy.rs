@@ -237,9 +237,17 @@ impl WsPool {
         let is_dc2_media = slot.dc == 2 && slot.is_media == 1;
         if is_mobile {
             // Cellular profile:
-            // DC2 chat has baseline target 1 for 0 ms pre-warm before first Telegram request.
-            // DC2 media also gets 1 standby socket to eliminate cold dials when sending photos/voice/stickers.
-            if self.is_slot_demanded(slot) || is_dc2_chat || is_dc2_media {
+            // DC2 chat and media have baseline target 1 for 0 ms pre-warm.
+            // Hot active chat slots (>= 2 connections within 30s) keep 2 sockets warm to avoid
+            // Wake TTR fallback stalls, automatically dropping back to 1 when idle or 0 screen-off.
+            let hot_chat_burst = slot.is_media == 0 && {
+                let map = self.demand.read();
+                map.get(&slot)
+                    .is_some_and(|d| d.request_count >= 2 && d.last_requested.elapsed() < Duration::from_secs(30))
+            };
+            if hot_chat_burst {
+                2
+            } else if self.is_slot_demanded(slot) || is_dc2_chat || is_dc2_media {
                 1
             } else {
                 0
@@ -307,9 +315,9 @@ impl WsPool {
         };
         let state = self.get_slot_sync(slot);
         let max_age = if MOBILE_NETWORK.load(Ordering::Relaxed) {
-            Duration::from_secs(55)
+            Duration::from_secs(25)
         } else {
-            Duration::from_secs(90)
+            Duration::from_secs(35)
         };
         let res = state.try_pop_fresh_matching(max_age, expected_domain.as_deref());
         if res.is_some() {
@@ -1376,7 +1384,26 @@ async fn cfproxy_acquire_ws(
     dc: i32,
     is_media: bool,
     cancel_token: &CancellationToken,
-) -> Option<(Arc<RawWebSocket>, String, bool)> {
+) -> Option<(Arc<RawWebSocket>, String, bool, bool)> {
+    cfproxy_acquire_ws_mode(pool, dc, is_media, cancel_token, true).await
+}
+
+async fn cfproxy_acquire_fresh_ws(
+    pool: &Arc<WsPool>,
+    dc: i32,
+    is_media: bool,
+    cancel_token: &CancellationToken,
+) -> Option<(Arc<RawWebSocket>, String, bool, bool)> {
+    cfproxy_acquire_ws_mode(pool, dc, is_media, cancel_token, false).await
+}
+
+async fn cfproxy_acquire_ws_mode(
+    pool: &Arc<WsPool>,
+    dc: i32,
+    is_media: bool,
+    cancel_token: &CancellationToken,
+    allow_pool: bool,
+) -> Option<(Arc<RawWebSocket>, String, bool, bool)> {
     pool.record_demand(dc, is_media);
 
     let (use_cf, user_domain) = {
@@ -1397,14 +1424,16 @@ async fn cfproxy_acquire_ws(
         let remaining = cfproxy_429_cooldown_remaining_scoped(&user_domain, ProtoScope::Mtproto);
         if remaining == Duration::ZERO {
             // Tier 1a: Instant capture from pre-warmed WsPool socket pool (0 ms)
-            if let Some((ws, domain)) = pool.get(dc, is_media).await {
-                ldebug!(
-                    " DC{}{} acquired from WsPool Worker socket pool (0 ms): {}",
-                    dc,
-                    media_tag(is_media),
-                    domain
-                );
-                return Some((ws, domain, true));
+            if allow_pool {
+                if let Some((ws, domain)) = pool.get(dc, is_media).await {
+                    ldebug!(
+                        " DC{}{} acquired from WsPool Worker socket pool (0 ms): {}",
+                        dc,
+                        media_tag(is_media),
+                        domain
+                    );
+                    return Some((ws, domain, true, true));
+                }
             }
 
             let uplink_lease = crate::cfproxy::try_acquire_uplink_dial()?;
@@ -1451,7 +1480,7 @@ async fn cfproxy_acquire_ws(
                 let slot = DcSlot { dc, is_media: is_media_int(is_media) };
                 let state = pool.get_slot_sync(slot);
                 pool.trigger_refill(slot, &state);
-                return Some((Arc::new(ws), user_domain, true));
+                return Some((Arc::new(ws), user_domain, true, false));
             }
             let is_unreachable = err_opt
                 .as_ref()
@@ -1477,25 +1506,28 @@ async fn cfproxy_acquire_ws(
     }
 
     // Tier 2a: Instant capture from pre-warmed WsPool socket pool (0 ms)
-    if let Some((ws, domain)) = pool.get(dc, is_media).await {
-        ldebug!(
-            " DC{}{} acquired from WsPool socket pool (0 ms): {}",
-            dc,
-            media_tag(is_media),
-            domain
-        );
-        return Some((ws, domain, false));
+    if allow_pool {
+        if let Some((ws, domain)) = pool.get(dc, is_media).await {
+            ldebug!(
+                " DC{}{} acquired from WsPool socket pool (0 ms): {}",
+                dc,
+                media_tag(is_media),
+                domain
+            );
+            return Some((ws, domain, false, true));
+        }
     }
 
     let uplink_lease = crate::cfproxy::try_acquire_uplink_dial()?;
     let net_gen = crate::generation_guard::current_network();
 
     // Tier 2b: Sticky-First Happy Eyeballs Anycast CDN race
-    let (race_res, any_unreachable) = cfproxy_acquire_raw_ws_race_with_status(
+    let (race_res, any_unreachable) = cfproxy_acquire_raw_ws_race_with_status_pool(
         dc,
         is_media,
         ProtoScope::Mtproto,
         cancel_token,
+        Some(pool),
     )
     .await;
     if let Some((ws, d)) = race_res {
@@ -1507,7 +1539,7 @@ async fn cfproxy_acquire_ws(
         };
         let state = pool.get_slot_sync(slot);
         pool.trigger_refill(slot, &state);
-        return Some((Arc::new(ws), d, false));
+        return Some((Arc::new(ws), d, false, false));
     }
     if !cancel_token.is_cancelled() {
         uplink_lease.finish_failure(net_gen, any_unreachable);
@@ -1522,6 +1554,16 @@ pub(crate) async fn cfproxy_acquire_raw_ws_race_with_status(
     is_media: bool,
     scope: ProtoScope,
     cancel_token: &CancellationToken,
+) -> (Option<(RawWebSocket, String)>, bool) {
+    cfproxy_acquire_raw_ws_race_with_status_pool(dc, is_media, scope, cancel_token, None).await
+}
+
+async fn cfproxy_acquire_raw_ws_race_with_status_pool(
+    dc: i32,
+    is_media: bool,
+    scope: ProtoScope,
+    cancel_token: &CancellationToken,
+    pool: Option<&Arc<WsPool>>,
 ) -> (Option<(RawWebSocket, String)>, bool) {
     if crate::network_profile::is_network_offline() {
         return (None, true);
@@ -1620,7 +1662,7 @@ pub(crate) async fn cfproxy_acquire_raw_ws_race_with_status(
     let sticky_head_start = if qos >= 1 {
         Duration::from_millis(450)
     } else {
-        Duration::from_millis(250)
+        Duration::from_millis(350)
     };
     ldebug!(
         "[{}] Happy Eyeballs Race: {} targets for DC{}{} (sticky_first={})",
@@ -1798,20 +1840,53 @@ pub(crate) async fn cfproxy_acquire_raw_ws_race_with_status(
     }
 
     // A winner (or caller cancellation) makes all remaining attempts obsolete.
-    // Abort and await each handle within a bounded timeout so the number of active racer tasks
-    // becomes 0 and all TCP/TLS/DNS resources are freed.
+    // Abort losing racer handles synchronously, then offload bounded join + runner-up
+    // pool recycling/cleanup to a background task so Wake TTR avoids blocking on teardown.
+    child_cancel.cancel();
     for handle in &handles {
         handle.abort();
     }
-    for handle in handles {
-        let _ = tokio::time::timeout(Duration::from_millis(500), handle).await;
-    }
-
-    // Drain and gracefully close any runner-up connections that arrived in rx
-    while let Ok((extra_ws, extra_dom, _)) = rx.try_recv() {
-        ldebug!("[{}] closing runner-up connection to {}", scope, extra_dom);
-        let _ = extra_ws.close().await;
-    }
+    let pool_recycle = pool.cloned();
+    tokio::spawn(async move {
+        for handle in handles {
+            let _ = tokio::time::timeout(Duration::from_millis(500), handle).await;
+        }
+        let slot = DcSlot {
+            dc,
+            is_media: is_media_int(is_media),
+        };
+        while let Ok((extra_ws, extra_dom, _)) = rx.try_recv() {
+            let can_recycle = pool_recycle.as_ref().is_some_and(|p| {
+                crate::generation_guard::is_current(expected)
+                    && crate::config::is_screen_on()
+                    && crate::config::get_battery_qos_level() == 0
+                    && p.target_size(slot) > 0
+            });
+            if can_recycle {
+                if let Some(ref p) = pool_recycle {
+                    let target = p.target_size(slot).max(1);
+                    let state = p.get_slot_sync(slot);
+                    let entry = PoolEntry {
+                        ws: Arc::new(extra_ws),
+                        domain: extra_dom.clone(),
+                        created: now_unix(),
+                    };
+                    match state.push_if_below(entry, target) {
+                        Ok(()) => {
+                            ldebug!("[{}] recycled runner-up connection into WsPool ({})", scope, extra_dom);
+                            continue;
+                        }
+                        Err(unpushed) => {
+                            let _ = unpushed.ws.close().await;
+                            continue;
+                        }
+                    }
+                }
+            }
+            ldebug!("[{}] closing runner-up connection to {}", scope, extra_dom);
+            let _ = extra_ws.close().await;
+        }
+    });
 
     if !crate::generation_guard::is_current(expected) {
         if let Some((ws, _)) = winning_res {
@@ -1841,19 +1916,14 @@ pub async fn dispatch_mtproto_uplink(
     dc: i32,
     is_media: bool,
     splitter: MsgSplitter,
-    clt_dec: &TrackedStream,
-    clt_enc: &TrackedStream,
-    tg_enc: &TrackedStream,
-    tg_dec: &TrackedStream,
+    clt_dec: TrackedStream,
+    clt_enc: TrackedStream,
+    tg_enc: TrackedStream,
+    tg_dec: TrackedStream,
     is_faketls: bool,
     initial_clt_data: Vec<u8>,
     cancel_token: CancellationToken,
 ) -> bool {
-    let clt_dec = clt_dec.clone_state();
-    let clt_enc = clt_enc.clone_state();
-    let tg_enc = tg_enc.clone_state();
-    let tg_dec = tg_dec.clone_state();
-
     let use_cf = CFPROXY_ENABLED.load(Ordering::Relaxed);
 
     if use_cf {
@@ -1888,9 +1958,37 @@ pub async fn dispatch_mtproto_uplink(
             }
         }
 
-        if let Some((ws, chosen_domain, is_worker)) =
+        if let Some((ws, chosen_domain, is_worker, from_pool)) =
             cfproxy_acquire_ws(pool, dc, is_media, &cancel_token).await
         {
+            let (ws, chosen_domain, is_worker) = if ws.send(relay_init).await.is_ok() {
+                (ws, chosen_domain, is_worker)
+            } else {
+                tokio::spawn(async move {
+                    let _ = ws.close().await;
+                });
+                if !from_pool {
+                    return false;
+                }
+                ldebug!(
+                    " DC{}{} pooled WSS failed on relay_init; retrying 1 fresh dial",
+                    dc,
+                    media_tag(is_media)
+                );
+                let Some((fresh_ws, fresh_domain, fresh_worker, _)) =
+                    cfproxy_acquire_fresh_ws(pool, dc, is_media, &cancel_token).await
+                else {
+                    return false;
+                };
+                if fresh_ws.send(relay_init).await.is_err() {
+                    tokio::spawn(async move {
+                        let _ = fresh_ws.close().await;
+                    });
+                    return false;
+                }
+                (fresh_ws, fresh_domain, fresh_worker)
+            };
+
             STATS.connections_cfproxy.fetch_add(1, Ordering::Relaxed);
             ldebug!(
                 " DC{}{} connected via {}: {}",
@@ -1899,11 +1997,6 @@ pub async fn dispatch_mtproto_uplink(
                 if is_worker { "Worker WSS" } else { "CDN" },
                 chosen_domain
             );
-
-            if ws.send(relay_init).await.is_err() {
-                let _ = ws.close().await;
-                return false;
-            }
 
             bridge_ws(
                 conn,
@@ -1974,23 +2067,11 @@ pub async fn handle_client(
         }
     }
 
-    let current_secret = PROXY_SECRET.read().clone();
-    let raw_secret_bytes = hex::decode(&current_secret).unwrap_or_default();
-    // Telegram Fake-TLS/DD secret derivation contract:
-    // If secret starts with 0xee or 0xdd, Telegram hashes exactly 16 bytes starting at index 1: raw_secret_bytes[1..17].
-    // If it's a standard 16-byte hex secret, Telegram hashes raw_secret_bytes[0..16].
-    let secret_bytes: Vec<u8> = if raw_secret_bytes.len() >= 17 && (raw_secret_bytes[0] == 0xee || raw_secret_bytes[0] == 0xdd) {
-        raw_secret_bytes[1..17].to_vec()
-    } else if raw_secret_bytes.len() >= 16 {
-        raw_secret_bytes[..16].to_vec()
-    } else {
-        raw_secret_bytes
-    };
-    if secret_bytes.len() != 16 {
+    let Some(secret_bytes) = crate::config::get_proxy_secret_bytes16() else {
         lwarn!("{}: MTProto secret is not configured; rejecting client", label);
         STATS.mtproto_errors.fetch_add(1, Ordering::Relaxed);
         return;
-    }
+    };
 
     // 1. Read initial 5 bytes to detect FakeTLS vs plain MTProto
     let mut initial_5 = [0u8; 5];
@@ -2173,10 +2254,10 @@ pub async fn handle_client(
         dc,
         is_media,
         splitter,
-        &clt_decryptor,
-        &clt_encryptor,
-        &tg_encryptor,
-        &tg_decryptor,
+        clt_decryptor,
+        clt_encryptor,
+        tg_encryptor,
+        tg_decryptor,
         is_faketls,
         initial_clt_data,
         cancel_token,
@@ -2202,7 +2283,7 @@ pub async fn run_proxy(
         *m = dc_opt_map.clone();
     }
 
-    start_cfproxy_refresh();
+    start_cfproxy_refresh_with_cancel(cancel_root.clone());
 
     pool.start_housekeeper();
     {

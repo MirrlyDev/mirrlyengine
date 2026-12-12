@@ -39,9 +39,19 @@ const DEFAULT_FAKETLS_SECRET: &str = "ee00112233445566778899aabbccddeeff676f6f67
 const TL_REQ_PQ_MULTI: u32 = 0xbe7e_8ef1;
 const TL_RES_PQ: u32 = 0x0516_2463;
 
+const LIVE_TG_DC_TARGETS: &[(i16, &str)] = &[
+    (2, "149.154.167.50:443"),  // DC2 chat
+    (4, "149.154.167.91:443"),  // DC4 chat/media
+    (1, "149.154.175.53:443"),  // DC1 chat
+    (5, "91.108.56.130:443"),   // DC5 chat
+    (-2, "149.154.167.50:443"), // DC2 media
+    (-4, "149.154.167.91:443"), // DC4 media
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExternalProto {
     Socks5,
+    Socks5Live,
     Mtproto,
     MtprotoFakeTls,
     MtprotoLive,
@@ -51,11 +61,12 @@ impl ExternalProto {
     pub fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "socks5" | "socks" => Ok(Self::Socks5),
+            "socks5-live" | "socks-live" | "tg-socks5" => Ok(Self::Socks5Live),
             "mtproto" | "mtproto-obfs2" | "obfs2" => Ok(Self::Mtproto),
             "mtproto-faketls" | "faketls" | "ee" => Ok(Self::MtprotoFakeTls),
             "mtproto-live" | "live" => Ok(Self::MtprotoLive),
             other => Err(format!(
-                "unsupported --proto '{other}' (expected socks5, mtproto, mtproto-faketls, mtproto-live)"
+                "unsupported --proto '{other}' (expected socks5, socks5-live, mtproto, mtproto-faketls, mtproto-live)"
             )),
         }
     }
@@ -63,10 +74,21 @@ impl ExternalProto {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Socks5 => "socks5",
+            Self::Socks5Live => "socks5-live",
             Self::Mtproto => "mtproto",
             Self::MtprotoFakeTls => "mtproto-faketls",
             Self::MtprotoLive => "mtproto-live",
         }
+    }
+
+    #[inline]
+    pub fn is_socks5(self) -> bool {
+        matches!(self, Self::Socks5 | Self::Socks5Live)
+    }
+
+    #[inline]
+    pub fn is_live_telegram(self) -> bool {
+        matches!(self, Self::Socks5Live | Self::MtprotoLive)
     }
 }
 
@@ -290,10 +312,21 @@ pub fn run_mirrly_so_server(
         let empty = CString::new("").unwrap();
 
         let bound_port = match proto {
-            ExternalProto::Socks5 => {
+            ExternalProto::Socks5 | ExternalProto::Socks5Live => {
+                let enable_cf = i32::from(proto == ExternalProto::Socks5Live);
                 if let Some(p) = lib.get_raw_sym("SetCfProxyConfig") {
                     let f: FnSetCfg = std::mem::transmute(p);
-                    f(0, empty.as_ptr());
+                    f(enable_cf, empty.as_ptr());
+                }
+                if proto == ExternalProto::Socks5Live {
+                    if let Some(p) = lib.get_raw_sym("SetFlowsealPerDcEnabled") {
+                        let f: FnSetInt = std::mem::transmute(p);
+                        f(1);
+                    }
+                    if let Some(p) = lib.get_raw_sym("SetTlsEnabled") {
+                        let f: FnSetInt = std::mem::transmute(p);
+                        f(1);
+                    }
                 }
                 let raw_start = lib
                     .get_raw_sym("StartSocks5Proxy")
@@ -1096,6 +1129,22 @@ impl MtprotoConn {
         Ok(Self { io, enc, dec })
     }
 
+    fn connect_over_socks5(
+        proxy_addr: SocketAddr,
+        target_dc_addr: SocketAddr,
+        dc_id: i16,
+        auth: Option<&(String, String)>,
+    ) -> Result<Self, String> {
+        let tcp = socks5_connect_with_auth(proxy_addr, target_dc_addr, auth)?;
+        tcp.set_nodelay(true).ok();
+        tcp.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        tcp.set_write_timeout(Some(Duration::from_secs(5))).ok();
+        let (init, enc, dec) = build_obfuscated2_init(dc_id, None);
+        let mut io = MtprotoClientStream::Plain(tcp);
+        io.write_encrypted(&init)?;
+        Ok(Self { io, enc, dec })
+    }
+
     fn send_intermediate_frame(&mut self, payload: &[u8]) -> Result<(), String> {
         let mut frame = Vec::with_capacity(4 + payload.len());
         frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
@@ -1451,6 +1500,129 @@ fn run_socks5_window(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn run_socks5_live_window(
+    proxy_addr: SocketAddr,
+    auth: Option<&(String, String)>,
+    dc_targets: &'static [(i16, &'static str)],
+    workers: usize,
+    duration: Duration,
+    reconnect_every: u64,
+    target_pid: Option<u32>,
+    phase_tag: &str,
+    pct_start: f64,
+    pct_span: f64,
+) -> WindowLoad {
+    let p0 = target_pid.and_then(capture_pid_resources);
+    let t0 = Instant::now();
+    let deadline = t0 + duration;
+    let total_sent = Arc::new(AtomicU64::new(0));
+    let total_ok = Arc::new(AtomicU64::new(0));
+    let total_err = Arc::new(AtomicU64::new(0));
+    let total_bytes = Arc::new(AtomicU64::new(0));
+    let lat_agg = Arc::new(parking_lot::Mutex::new(LatencyRecorder::new(2048)));
+    let auth_owned = auth.cloned();
+
+    let mut handles = Vec::with_capacity(workers);
+    for wid in 0..workers {
+        let a_opt = auth_owned.clone();
+        let s_cnt = Arc::clone(&total_sent);
+        let ok_cnt = Arc::clone(&total_ok);
+        let er_cnt = Arc::clone(&total_err);
+        let bytes_cnt = Arc::clone(&total_bytes);
+        let l_agg = Arc::clone(&lat_agg);
+        handles.push(
+            std::thread::Builder::new()
+                .name("bench-ext-socks5-live".to_string())
+                .spawn(move || {
+                    let mut local_rec = LatencyRecorder::new(512);
+                    let mut rbuf = Vec::with_capacity(128);
+                    let mut conn_opt: Option<MtprotoConn> = None;
+                    let mut iters = 0u64;
+                    let mut dc_cycle = wid;
+
+                    while Instant::now() < deadline {
+                        if conn_opt.is_none() {
+                            let (dc_id, addr_str) = dc_targets[dc_cycle % dc_targets.len()];
+                            dc_cycle = dc_cycle.wrapping_add(1);
+                            let dc_addr: SocketAddr = addr_str.parse().expect("valid DC target");
+                            match MtprotoConn::connect_over_socks5(
+                                proxy_addr,
+                                dc_addr,
+                                dc_id,
+                                a_opt.as_ref(),
+                            ) {
+                                Ok(c) => {
+                                    conn_opt = Some(c);
+                                    iters = 0;
+                                }
+                                Err(_) => {
+                                    s_cnt.fetch_add(1, Ordering::Relaxed);
+                                    er_cnt.fetch_add(1, Ordering::Relaxed);
+                                    std::thread::sleep(Duration::from_millis(20));
+                                    continue;
+                                }
+                            }
+                        }
+                        let conn = conn_opt.as_mut().unwrap();
+                        s_cnt.fetch_add(1, Ordering::Relaxed);
+                        let op0 = Instant::now();
+                        let mut nonce = [0u8; 16];
+                        rand::thread_rng().fill_bytes(&mut nonce);
+                        let req = encode_req_pq_multi(&nonce);
+                        if conn.send_intermediate_frame(&req).is_ok()
+                            && conn.recv_intermediate_frame(&mut rbuf).is_ok()
+                            && verify_res_pq_packet(&rbuf, &nonce).is_ok()
+                        {
+                            local_rec.record(op0.elapsed());
+                            ok_cnt.fetch_add(1, Ordering::Relaxed);
+                            bytes_cnt.fetch_add((req.len() + rbuf.len()) as u64, Ordering::Relaxed);
+                            iters += 1;
+                            if reconnect_every > 0 && iters >= reconnect_every {
+                                conn_opt = None;
+                            }
+                        } else {
+                            er_cnt.fetch_add(1, Ordering::Relaxed);
+                            conn_opt = None;
+                        }
+                    }
+                    l_agg.lock().merge_from(&local_rec);
+                })
+                .expect("spawn bench-ext-socks5-live"),
+        );
+    }
+    let timeseries = sample_external_window(
+        phase_tag,
+        pct_start,
+        pct_span,
+        duration,
+        deadline,
+        target_pid,
+        p0.as_ref(),
+        &total_ok,
+        &total_bytes,
+        &lat_agg,
+    );
+    for h in handles {
+        let _ = h.join();
+    }
+    let wall_secs = t0.elapsed().as_secs_f64().max(0.05);
+    let p1 = target_pid.and_then(capture_pid_resources);
+    let (cpu_ms, ctx_switches) = diff_pid_res(p0, p1);
+    let lat = lat_agg.lock().summary();
+    WindowLoad {
+        sent: total_sent.load(Ordering::Relaxed),
+        verified: total_ok.load(Ordering::Relaxed),
+        dropped: total_err.load(Ordering::Relaxed),
+        total_bytes: total_bytes.load(Ordering::Relaxed),
+        wall_secs,
+        cpu_ms,
+        ctx_switches,
+        lat,
+        timeseries,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_mtproto_window(
     proxy_addr: SocketAddr,
     use_faketls: bool,
@@ -1502,10 +1674,23 @@ fn run_mtproto_window(
                     let mut rbuf = Vec::with_capacity(chunk.max(128));
                     let mut conn_opt: Option<MtprotoConn> = None;
                     let mut iters = 0u64;
+                    let mut dc_cycle = wid;
+                    let live_dcs: &[i16] = if reconnect_every > 10 {
+                        &[2, 4, 1, 5, -2, -4]
+                    } else {
+                        &[2, 4]
+                    };
 
                     while Instant::now() < deadline {
                         if conn_opt.is_none() {
-                            match MtprotoConn::connect(proxy_addr, 2, use_faketls, &secret_16, &dom) {
+                            let target_dc = if live_mode {
+                                let d = live_dcs[dc_cycle % live_dcs.len()];
+                                dc_cycle = dc_cycle.wrapping_add(1);
+                                d
+                            } else {
+                                2
+                            };
+                            match MtprotoConn::connect(proxy_addr, target_dc, use_faketls, &secret_16, &dom) {
                                 Ok(c) => {
                                     conn_opt = Some(c);
                                     iters = 0;
@@ -1623,7 +1808,7 @@ pub fn run_external_engine_benchmark(
             mock_dc = Some((a, stop));
             Some(a)
         }
-        ExternalProto::MtprotoLive => None,
+        ExternalProto::MtprotoLive | ExternalProto::Socks5Live => None,
     };
 
     let running = start_target(
@@ -1635,7 +1820,7 @@ pub fn run_external_engine_benchmark(
         upstream_hint,
     )?;
 
-    if opts.proto == ExternalProto::Socks5 {
+    if opts.proto.is_socks5() {
         if let Err(err) = preflight_socks5_ready(running.addr, opts.socks_auth.as_ref()) {
             drop(running._guard);
             for (addr, stop) in echo_addrs.into_iter().zip(echo_stops) {
@@ -1647,15 +1832,19 @@ pub fn run_external_engine_benchmark(
     }
 
     let live_use_faketls = secret_full.to_ascii_lowercase().starts_with("ee");
-    if opts.proto == ExternalProto::MtprotoLive {
+    if opts.proto.is_live_telegram() {
         let warm_deadline = Instant::now() + Duration::from_millis(3200);
         for _ in 0..3 {
             if Instant::now() >= warm_deadline {
                 break;
             }
-            if let Ok(mut c) =
+            let probe = if opts.proto == ExternalProto::Socks5Live {
+                let dc2: SocketAddr = LIVE_TG_DC_TARGETS[0].1.parse().unwrap();
+                MtprotoConn::connect_over_socks5(running.addr, dc2, 2, opts.socks_auth.as_ref())
+            } else {
                 MtprotoConn::connect(running.addr, 2, live_use_faketls, &secret_16, &domain)
-            {
+            };
+            if let Ok(mut c) = probe {
                 let mut nonce = [0u8; 16];
                 rand::thread_rng().fill_bytes(&mut nonce);
                 let req = encode_req_pq_multi(&nonce);
@@ -1692,7 +1881,7 @@ pub fn run_external_engine_benchmark(
     };
     let workers = cfg
         .concurrency
-        .unwrap_or(if opts.proto == ExternalProto::MtprotoLive { 2 } else { 4 })
+        .unwrap_or(if opts.proto.is_live_telegram() { 2 } else { 4 })
         .clamp(1, 8);
 
     let live_use_faketls = secret_full.to_ascii_lowercase().starts_with("ee");
@@ -1708,6 +1897,18 @@ pub fn run_external_engine_benchmark(
             4096,
             true,
             96,
+            running.pid,
+            "active_load",
+            5.0,
+            50.0,
+        ),
+        ExternalProto::Socks5Live => run_socks5_live_window(
+            running.addr,
+            opts.socks_auth.as_ref(),
+            LIVE_TG_DC_TARGETS,
+            workers,
+            Duration::from_secs(active_secs),
+            12,
             running.pid,
             "active_load",
             5.0,
@@ -1779,6 +1980,18 @@ pub fn run_external_engine_benchmark(
             55.0,
             28.0,
         ),
+        ExternalProto::Socks5Live => run_socks5_live_window(
+            running.addr,
+            opts.socks_auth.as_ref(),
+            &LIVE_TG_DC_TARGETS[..2],
+            1,
+            Duration::from_secs(chat_secs),
+            8,
+            running.pid,
+            "chat_rpc",
+            55.0,
+            28.0,
+        ),
         ExternalProto::Mtproto | ExternalProto::MtprotoFakeTls => run_mtproto_window(
             running.addr,
             opts.proto == ExternalProto::MtprotoFakeTls,
@@ -1822,12 +2035,13 @@ pub fn run_external_engine_benchmark(
     let idle_p1 = running.pid.and_then(capture_pid_resources);
     let (idle_cpu_ms, idle_ctx) = diff_pid_res(idle_p0, idle_p1);
 
-    // 4. Post-idle wake reconnect (8 fresh handshakes)
-    let wake_target_count = if opts.proto == ExternalProto::MtprotoLive {
+    // 4. Post-idle wake reconnect (8 fresh handshakes or 4 live multi-DC checks)
+    let wake_target_count = if opts.proto.is_live_telegram() {
         4usize
     } else {
         8usize
     };
+    let wake_live_dcs: &[i16] = &[2, 4, 1, -2];
     let mut wake_ok = 0u64;
     let mut wake_rec = LatencyRecorder::new(64);
     for wi in 0..wake_target_count {
@@ -1842,6 +2056,31 @@ pub fn run_external_engine_benchmark(
                     let p = [0x77u8; 256];
                     let mut r = [0u8; 256];
                     ws.write_all(&p).is_ok() && ws.read_exact(&mut r).is_ok() && r == p
+                } else {
+                    false
+                }
+            }
+            ExternalProto::Socks5Live => {
+                let (dc_id, addr_str) = match wi {
+                    0 => LIVE_TG_DC_TARGETS[0],
+                    1 => LIVE_TG_DC_TARGETS[1],
+                    2 => LIVE_TG_DC_TARGETS[2],
+                    _ => LIVE_TG_DC_TARGETS[4],
+                };
+                let dc_addr: SocketAddr = addr_str.parse().unwrap();
+                if let Ok(mut c) = MtprotoConn::connect_over_socks5(
+                    running.addr,
+                    dc_addr,
+                    dc_id,
+                    opts.socks_auth.as_ref(),
+                ) {
+                    let mut nonce = [0u8; 16];
+                    rand::thread_rng().fill_bytes(&mut nonce);
+                    let req = encode_req_pq_multi(&nonce);
+                    let mut r = Vec::new();
+                    c.send_intermediate_frame(&req).is_ok()
+                        && c.recv_intermediate_frame(&mut r).is_ok()
+                        && verify_res_pq_packet(&r, &nonce).is_ok()
                 } else {
                     false
                 }
@@ -1864,9 +2103,14 @@ pub fn run_external_engine_benchmark(
                 }
             }
             ExternalProto::MtprotoLive => {
-                if let Ok(mut c) =
-                    MtprotoConn::connect(running.addr, 2, live_use_faketls, &secret_16, &domain)
-                {
+                let dc_id = wake_live_dcs[wi % wake_live_dcs.len()];
+                if let Ok(mut c) = MtprotoConn::connect(
+                    running.addr,
+                    dc_id,
+                    live_use_faketls,
+                    &secret_16,
+                    &domain,
+                ) {
                     let mut nonce = [0u8; 16];
                     rand::thread_rng().fill_bytes(&mut nonce);
                     let req = encode_req_pq_multi(&nonce);
@@ -1950,7 +2194,7 @@ pub fn run_external_engine_benchmark(
     let chat_mj = chat_load.cpu_ms * 1.80 + (chat_load.ctx_switches as f64 * 0.045);
     let idle_mj = idle_cpu_ms * 1.80 + (idle_ctx as f64 * 0.045);
 
-    let is_micro_traffic = active_mb < 2.0 || opts.proto == ExternalProto::MtprotoLive;
+    let is_micro_traffic = active_mb < 2.0 || opts.proto.is_live_telegram();
     let energy_mj_per_mb = if !is_micro_traffic {
         active_mj / active_mb.max(0.05)
     } else {
@@ -2087,7 +2331,7 @@ pub fn run_external_engine_benchmark(
             uplink: pid_tag.clone(),
             tls_enabled: matches!(
                 opts.proto,
-                ExternalProto::MtprotoFakeTls | ExternalProto::MtprotoLive
+                ExternalProto::Socks5Live | ExternalProto::MtprotoFakeTls | ExternalProto::MtprotoLive
             ),
             padding_enabled: false,
             split_enabled: false,
@@ -2123,7 +2367,7 @@ pub fn run_external_engine_benchmark(
             uplink: pid_tag.clone(),
             tls_enabled: matches!(
                 opts.proto,
-                ExternalProto::MtprotoFakeTls | ExternalProto::MtprotoLive
+                ExternalProto::Socks5Live | ExternalProto::MtprotoFakeTls | ExternalProto::MtprotoLive
             ),
             padding_enabled: false,
             split_enabled: false,
@@ -2246,7 +2490,7 @@ pub fn run_external_engine_benchmark(
             metric_value: delivery_pct,
             threshold: 99.0,
         }],
-        hardware_offline_verified: !matches!(opts.proto, ExternalProto::MtprotoLive),
+        hardware_offline_verified: !opts.proto.is_live_telegram(),
         binary_meta: Some(BinaryArtifactMeta {
             path: crate::bench::sanitize_artifact_display_path(&running.artifact_path),
             sha256: running.sha256,
@@ -2384,5 +2628,17 @@ mod tests {
         let snap = capture_pid_resources(std::process::id())
             .expect("capture_pid_resources(self) must succeed on Linux/Android/Windows");
         assert!(snap.current_rss_mb > 0.1 || snap.peak_rss_mb > 0.1);
+    }
+
+    #[test]
+    fn test_socks5_live_proto_and_dc_targets() {
+        assert_eq!(ExternalProto::parse("socks5-live").unwrap(), ExternalProto::Socks5Live);
+        assert!(ExternalProto::Socks5Live.is_socks5());
+        assert!(ExternalProto::Socks5Live.is_live_telegram());
+        assert!(!ExternalProto::Socks5.is_live_telegram());
+        for &(dc_id, addr) in LIVE_TG_DC_TARGETS {
+            assert!(dc_id != 0);
+            assert!(addr.parse::<SocketAddr>().is_ok(), "invalid DC target {addr}");
+        }
     }
 }

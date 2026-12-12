@@ -595,6 +595,10 @@ pub fn init_cfproxy_domains() {
 }
 
 pub fn start_cfproxy_refresh() {
+    start_cfproxy_refresh_with_cancel(CancellationToken::new());
+}
+
+pub fn start_cfproxy_refresh_with_cancel(cancel: CancellationToken) {
     if crate::network_profile::is_network_offline() {
         ldebug!(" CF: сеть в офлайне, откладываю HTTPS-обновление списка доменов");
         return;
@@ -608,7 +612,15 @@ pub fn start_cfproxy_refresh() {
         return;
     }
     tokio::spawn(async move {
+        // Defer background domain list fetch so it never contends with initial proxy dials.
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            _ = tokio::time::sleep(Duration::from_secs(15)) => {}
+        }
         for _ in 0..3 {
+            if cancel.is_cancelled() {
+                return;
+            }
             if crate::network_profile::is_network_offline() {
                 return;
             }
@@ -616,6 +628,7 @@ pub fn start_cfproxy_refresh() {
                 return;
             }
             tokio::select! {
+                _ = cancel.cancelled() => return,
                 _ = crate::config::NETWORK_ONLINE_NOTIFY.notified() => {}
                 _ = tokio::time::sleep(Duration::from_secs(10)) => {}
             }
@@ -1055,8 +1068,67 @@ static WINNER_CACHE: Lazy<
     parking_lot::RwLock<std::collections::HashMap<String, CfWinnerCacheEntry>>,
 > = Lazy::new(|| parking_lot::RwLock::new(std::collections::HashMap::new()));
 
+pub const HTTP_RESCUE_TTL: Duration = Duration::from_secs(180);
+pub const HTTP_RESCUE_NETWORK_THRESHOLD: usize = 2;
+
+static HTTP_RESCUE_CACHE: Lazy<
+    parking_lot::RwLock<std::collections::HashMap<String, (Instant, u64)>>,
+> = Lazy::new(|| parking_lot::RwLock::new(std::collections::HashMap::new()));
+
+pub fn clear_http_port80_rescue_cache() {
+    HTTP_RESCUE_CACHE.write().clear();
+}
+
+pub fn mark_http_port80_rescue_success(
+    expected: crate::generation_guard::GenerationStamp,
+    domain: &str,
+) {
+    let base = crate::balancer::normalize_domain(domain);
+    if !base.is_empty() {
+        crate::generation_guard::apply_if_current(expected, || {
+            let now = Instant::now();
+            let mut guard = HTTP_RESCUE_CACHE.write();
+            guard.retain(|_, (until, g)| *g == expected.network && *until > now);
+            guard.insert(base, (now + HTTP_RESCUE_TTL, expected.network));
+        });
+    }
+}
+
+pub fn clear_http_port80_rescue(domain: &str) {
+    let base = crate::balancer::normalize_domain(domain);
+    if !base.is_empty() {
+        HTTP_RESCUE_CACHE.write().remove(&base);
+    }
+}
+
+pub fn is_http_port80_rescue_preferred(domain: &str) -> bool {
+    let cur_gen = crate::generation_guard::current_network();
+    let now = Instant::now();
+    let base = crate::balancer::normalize_domain(domain);
+    let guard = HTTP_RESCUE_CACHE.read();
+    let active_count = guard
+        .iter()
+        .filter(|(_, (until, g))| *g == cur_gen && *until > now)
+        .count();
+    if active_count >= HTTP_RESCUE_NETWORK_THRESHOLD {
+        return true;
+    }
+    if base.is_empty() {
+        return false;
+    }
+    guard
+        .get(&base)
+        .map(|(until, g)| *g == cur_gen && *until > now)
+        .unwrap_or(false)
+}
+
+pub fn is_cf_tls443_degraded_for_domain(domain: &str) -> bool {
+    crate::config::is_ws_http_fallback_enabled() && is_http_port80_rescue_preferred(domain)
+}
+
 pub fn clear_winner_cache() {
     WINNER_CACHE.write().clear();
+    clear_http_port80_rescue_cache();
 }
 
 pub fn invalidate_winner_host(domain: &str) {
@@ -1097,6 +1169,7 @@ pub fn clear_doh_cache() {
     DOH_CACHE.write().clear();
     WINNER_CACHE.write().clear();
     DNS_NEGATIVE_CACHE.lock().clear();
+    clear_http_port80_rescue_cache();
 }
 
 pub fn invalidate_doh_host(domain: &str) {
@@ -1104,6 +1177,7 @@ pub fn invalidate_doh_host(domain: &str) {
     if !domain.is_empty() {
         DOH_CACHE.write().remove(&domain);
         WINNER_CACHE.write().remove(&domain);
+        clear_http_port80_rescue(&domain);
     }
 }
 
@@ -1788,10 +1862,57 @@ pub async fn cf_connect_domain_with_category(
             && crate::config::is_ws_http_fallback_enabled()
             && !path.starts_with("/tcp");
         let primary_timeout = if allow_http_fallback {
-            phase_timeout.min(Duration::from_millis(2800))
+            phase_timeout.min(Duration::from_millis(2200))
         } else {
             phase_timeout
         };
+
+        if allow_http_fallback && is_http_port80_rescue_preferred(domain) {
+            let http_addrs: Vec<SocketAddr> = addrs_to_dial
+                .iter()
+                .map(|a| SocketAddr::new(a.ip(), 80))
+                .collect();
+            ldebug!(
+                "CF TLS 443 previously rescued on {} — trying HTTP port 80 first",
+                domain
+            );
+            match crate::ws::ws_connect_happy_eyeballs_split_with_tls(
+                domain,
+                domain,
+                path,
+                early_data,
+                &http_addrs,
+                Duration::from_millis(2400),
+                false,
+            )
+            .await
+            {
+                Ok((ws, winner_addr)) => {
+                    let winner_ip = winner_addr.ip().to_string();
+                    ldebug!(
+                        "CF HTTP port 80 prioritized rescue connected {} -> {}",
+                        domain,
+                        winner_ip
+                    );
+                    set_cached_winner(
+                        expected,
+                        domain,
+                        SocketAddr::new(winner_addr.ip(), default_port),
+                    );
+                    mark_http_port80_rescue_success(expected, domain);
+                    return (Some(ws), winner_ip, None);
+                }
+                Err(rescue_err) => {
+                    let is_canceled = matches!(rescue_err, WsError::Canceled)
+                        || cancel_token.map(|c| c.is_cancelled()).unwrap_or(false);
+                    let is_unreachable = crate::ws::is_network_unreachable_error(&rescue_err)
+                        || crate::network_profile::is_network_offline();
+                    if !is_canceled && !is_unreachable {
+                        clear_http_port80_rescue(domain);
+                    }
+                }
+            }
+        }
 
         match crate::ws::ws_connect_happy_eyeballs_ext(
             domain,
@@ -1805,6 +1926,7 @@ pub async fn cf_connect_domain_with_category(
             Ok((ws, winner_addr)) => {
                 let winner_ip = winner_addr.ip().to_string();
                 ldebug!(" CF Happy Eyeballs connected {} -> {}", domain, winner_ip);
+                clear_http_port80_rescue(domain);
                 set_cached_winner(expected, domain, winner_addr);
                 (Some(ws), winner_ip, None)
             }
@@ -1833,7 +1955,7 @@ pub async fn cf_connect_domain_with_category(
                             path,
                             early_data,
                             &http_addrs,
-                            Duration::from_millis(3200),
+                            Duration::from_millis(2400),
                             false,
                         )
                         .await
@@ -1849,6 +1971,7 @@ pub async fn cf_connect_domain_with_category(
                             domain,
                             SocketAddr::new(winner_addr.ip(), default_port),
                         );
+                        mark_http_port80_rescue_success(expected, domain);
                         return (Some(ws), winner_ip, None);
                     }
                 }
@@ -2209,6 +2332,7 @@ mod tests {
 
     #[test]
     fn test_doh_cache_clear() {
+        let _guard = crate::config::FlowsealPerDcTestGuard::acquire();
         let test_ip = "1.2.3.4".parse::<IpAddr>().unwrap();
         DOH_CACHE.write().insert(
             "test.worker.dev".to_string(),
@@ -2747,5 +2871,34 @@ mod tests {
         done.store(true, std::sync::atomic::Ordering::Relaxed);
 
         crate::balancer::BALANCER.write().reset_ranking();
+    }
+
+    #[test]
+    fn test_http_port80_rescue_cache_domain_and_network_threshold() {
+        let _guard = crate::config::FlowsealPerDcTestGuard::acquire();
+        clear_http_port80_rescue_cache();
+        let expected = crate::generation_guard::snapshot();
+
+        assert!(!is_http_port80_rescue_preferred("kws2.fixtelega.co.uk"));
+        assert!(!is_http_port80_rescue_preferred("kws4.pclead.co.uk"));
+
+        // Single domain rescued -> only that normalized base domain prefers port 80.
+        mark_http_port80_rescue_success(expected, "kws2.fixtelega.co.uk");
+        assert!(is_http_port80_rescue_preferred("kws4.fixtelega.co.uk"));
+        assert!(!is_http_port80_rescue_preferred("kws4.pclead.co.uk"));
+
+        // Second distinct domain rescued -> network-wide threshold reached for all Flowseal domains.
+        mark_http_port80_rescue_success(expected, "kws1.cakeisalie.co.uk");
+        assert!(is_http_port80_rescue_preferred("kws4.pclead.co.uk"));
+
+        // Clearing one drops below threshold, leaving the remaining domain rescued.
+        clear_http_port80_rescue("fixtelega.co.uk");
+        assert!(!is_http_port80_rescue_preferred("kws4.fixtelega.co.uk"));
+        assert!(is_http_port80_rescue_preferred("kws2.cakeisalie.co.uk"));
+        assert!(!is_http_port80_rescue_preferred("kws4.pclead.co.uk"));
+
+        // clear_winner_cache wipes HTTP rescue memory cleanly.
+        clear_winner_cache();
+        assert!(!is_http_port80_rescue_preferred("kws2.cakeisalie.co.uk"));
     }
 }

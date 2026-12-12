@@ -60,6 +60,10 @@ const MAX_CHANNEL_INFLIGHT_BYTES: usize = 16 * 1024 * 1024;
 const CLIENT_READ_BUF_SIZE: usize = 64 * 1024;
 const H2_LANE_IDLE_TTL: Duration = Duration::from_secs(55);
 const H2_UNSUPPORTED_TTL: Duration = Duration::from_secs(300);
+const H2_TRANSIENT_BACKOFF_TTL: Duration = Duration::from_secs(60);
+const H2_COLD_DIAL_BUDGET_MOBILE: Duration = Duration::from_millis(1600);
+const H2_COLD_DIAL_BUDGET_WIFI: Duration = Duration::from_millis(1400);
+const H2_ATTEMPT_CONNECT_TIMEOUT: Duration = Duration::from_millis(1100);
 const RPC_POST_TIMEOUT: Duration = Duration::from_secs(35);
 
 #[inline]
@@ -235,6 +239,19 @@ fn mark_domain_h2_unsupported(domain: &str, net_gen: u64) {
         .insert(domain.to_string(), (Instant::now() + H2_UNSUPPORTED_TTL, net_gen));
 }
 
+fn mark_domain_h2_transient_backoff(domain: &str, net_gen: u64) {
+    let now = Instant::now();
+    let new_until = now + H2_TRANSIENT_BACKOFF_TTL;
+    let mut map = H2_UNSUPPORTED.lock();
+    map.retain(|_, (until, g)| *g == net_gen && *until > now);
+    if let Some((existing_until, _)) = map.get(domain) {
+        if *existing_until >= new_until {
+            return;
+        }
+    }
+    map.insert(domain.to_string(), (new_until, net_gen));
+}
+
 fn evict_lane_from_pool(lane: &H2Lane) {
     let key = LaneKey {
         dc: lane.dc,
@@ -369,10 +386,11 @@ async fn dial_h2_lane_for_domain(
         }
     }
 
-    let connect_timeout = Duration::from_secs_f64(adaptive_ws_connect_timeout().max(1.0));
+    let connect_timeout =
+        Duration::from_secs_f64(adaptive_ws_connect_timeout().max(1.0)).min(H2_ATTEMPT_CONNECT_TIMEOUT);
     let dial_t0 = Instant::now();
 
-    for addr in addrs.into_iter().take(4) {
+    for addr in addrs.into_iter().take(2) {
         if cancel.is_cancelled() || !is_current(expected) || is_network_offline() {
             return None;
         }
@@ -419,7 +437,7 @@ async fn dial_h2_lane_for_domain(
             crate::config::is_tls_record_fragment_enabled() || is_tls_record_padding_enabled(),
         );
         let tls_start = Instant::now();
-        let tls_timeout = ws_handshake_timeout(connect_timeout);
+        let tls_timeout = ws_handshake_timeout(connect_timeout).min(Duration::from_millis(1200));
         let tls_res = tokio::select! {
             _ = cancel.cancelled() => return None,
             r = tokio::time::timeout(tls_timeout, connector.connect(sni, split_stream)) => r,
@@ -534,14 +552,22 @@ pub async fn try_open_media_lane(
         return None;
     }
 
-    // First look for a warm live H2 lane among cooled-down & H2-capable candidates.
-    for domain in &candidates {
+    let eligible_candidates: Vec<String> = candidates
+        .into_iter()
+        .filter(|domain| {
+            let host = format!("kws{}.{}", effective_dc, domain);
+            cfproxy_429_cooldown_remaining_scoped(&host, scope) == Duration::ZERO
+                && !is_domain_h2_unsupported(domain, expected.network)
+                && !crate::cfproxy::is_cf_tls443_degraded_for_domain(domain)
+        })
+        .collect();
+    if eligible_candidates.is_empty() {
+        return None;
+    }
+
+    // First look for a warm live H2 lane among eligible candidates.
+    for domain in &eligible_candidates {
         let host = format!("kws{}.{}", effective_dc, domain);
-        if cfproxy_429_cooldown_remaining_scoped(&host, scope) > Duration::ZERO
-            || is_domain_h2_unsupported(domain, expected.network)
-        {
-            continue;
-        }
         if let Some(lane) = take_cached_lane(effective_dc, domain, expected.network) {
             lane.touch();
             return Some((lane, host));
@@ -549,21 +575,51 @@ pub async fn try_open_media_lane(
     }
 
     let uplink_lease = try_acquire_uplink_dial()?;
-    for domain in candidates {
-        let host = format!("kws{}.{}", effective_dc, domain);
-        if cfproxy_429_cooldown_remaining_scoped(&host, scope) > Duration::ZERO
-            || is_domain_h2_unsupported(&domain, expected.network)
-        {
-            continue;
+    let cold_budget = if crate::config::MOBILE_NETWORK.load(Ordering::Relaxed) {
+        H2_COLD_DIAL_BUDGET_MOBILE
+    } else {
+        H2_COLD_DIAL_BUDGET_WIFI
+    };
+    let active_idx = std::sync::atomic::AtomicUsize::new(0);
+    let dial_fut = async {
+        for (idx, domain) in eligible_candidates.iter().enumerate() {
+            active_idx.store(idx, Ordering::Relaxed);
+            if cancel.is_cancelled() || !is_current(expected) || is_network_offline() {
+                return None;
+            }
+            if let Some(lane) =
+                dial_h2_lane_for_domain(effective_dc, domain, expected, cancel).await
+            {
+                let host = lane.target_host.clone();
+                return Some((lane, host));
+            }
+            if !cancel.is_cancelled() && is_current(expected) && !is_network_offline() {
+                mark_domain_h2_transient_backoff(domain, expected.network);
+                BALANCER
+                    .write()
+                    .record_failure(expected.network, effective_dc, true, domain);
+            }
         }
-        if let Some(lane) = dial_h2_lane_for_domain(effective_dc, &domain, expected, cancel).await {
+        None
+    };
+
+    match tokio::time::timeout(cold_budget, dial_fut).await {
+        Ok(Some((lane, host))) => {
             uplink_lease.finish_success();
-            let host = lane.target_host.clone();
             return Some((lane, host));
         }
-        BALANCER
-            .write()
-            .record_failure(expected.network, effective_dc, true, &domain);
+        Ok(None) => {}
+        Err(_) => {
+            let stalled_idx = active_idx
+                .load(Ordering::Relaxed)
+                .min(eligible_candidates.len().saturating_sub(1));
+            if let Some(domain) = eligible_candidates.get(stalled_idx) {
+                mark_domain_h2_transient_backoff(domain, expected.network);
+                BALANCER
+                    .write()
+                    .record_failure(expected.network, effective_dc, true, domain);
+            }
+        }
     }
 
     if !cancel.is_cancelled() {
@@ -1724,5 +1780,35 @@ mod tests {
             .unwrap()
             .unwrap();
         srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_try_open_media_lane_skips_when_tls443_degraded() {
+        let _flowseal_guard = crate::config::FlowsealPerDcTestGuard::acquire();
+        clear_pool();
+        crate::cfproxy::clear_http_port80_rescue_cache();
+        crate::cfproxy::init_cfproxy_domains();
+        let _media_guard = crate::config::MediaRescueTestGuard::acquire();
+        crate::config::set_ws_http_fallback_enabled(true);
+
+        let expected = snapshot();
+        // Two distinct domains rescued on port 80 cross the network threshold.
+        crate::cfproxy::mark_http_port80_rescue_success(expected, "fixtelega.co.uk");
+        crate::cfproxy::mark_http_port80_rescue_success(expected, "cakeisalie.co.uk");
+
+        let cancel = CancellationToken::new();
+        let t0 = Instant::now();
+        let res = try_open_media_lane(4, ProtoScope::Socks5, &cancel).await;
+        let elapsed = t0.elapsed();
+
+        crate::cfproxy::clear_http_port80_rescue_cache();
+        clear_pool();
+
+        assert!(res.is_none());
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "expected instant bypass of H2 when TLS 443 is port-80-rescued, took {:?}",
+            elapsed
+        );
     }
 }
