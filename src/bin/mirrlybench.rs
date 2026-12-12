@@ -24,7 +24,7 @@ fn print_help() {
          OPTIONS:\n\
            --mode <quick|ab_compare|energy_soak|energy_survival|proxy_thermal_audit|gauntlet|offline_battery|full>\n\
                                                        Benchmark profile (default: quick)\n\
-           --duration <secs>                           Duration override per phase\n\
+           --duration <secs>                           Duration override (min 60s; default 60s, live-session 300s)\n\
            --concurrency <n>                           Concurrent client streams\n\
            --threads <n>                               Tokio worker threads (1..16)\n\
            --rtt <ms>                                  Simulated upstream RTT ms (default: 4)\n\
@@ -1032,6 +1032,18 @@ fn main() {
             std::process::exit(1);
         }
         return;
+    }
+
+    const MIN_CLI_DURATION_SECS: u64 = 60;
+    if let Some(v) = cfg.duration_secs {
+        if v < MIN_CLI_DURATION_SECS {
+            eprintln!(
+                "[warn] --duration {v}s is below the {MIN_CLI_DURATION_SECS}s accuracy floor; clamping to {MIN_CLI_DURATION_SECS}s"
+            );
+            cfg.duration_secs = Some(MIN_CLI_DURATION_SECS);
+        }
+    } else if !proto.is_live_session() {
+        cfg.duration_secs = Some(MIN_CLI_DURATION_SECS);
     }
 
     // Cross-engine A-vs-B mode (--engine-a ... --engine-b ...)
