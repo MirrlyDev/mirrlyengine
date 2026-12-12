@@ -47,7 +47,7 @@ const ACTIVE_CPU_MJ_PER_MS: f64 = 1.80;
 const WAKEUP_COST_MJ: f64 = 0.045;
 const COLD_DIAL_CHURN_MJ: f64 = 1.20;
 const BASE_STANDBY_FLOOR_MW: f64 = 0.45;
-const MAH_PER_MJ_3V85: f64 = 1.0 / (3.85 * 3.6);
+const MAH_PER_MJ_3V85: f64 = 1.0 / (3.85 * 3.6 * 1000.0);
 
 /// Restores every global engine knob mutated during `energy_survival` scenarios.
 struct EnergyBenchConfigGuard {
@@ -1527,7 +1527,11 @@ pub fn run_energy_survival_suite(
     let energy_mj_per_mb = total_mj / total_data_mb;
     let total_rpc = pkt_verified.max(1) as f64;
     let energy_mj_per_1k_rpc = ((active_crypto_io_mj + wakeup_overhead_mj) * 1000.0) / total_rpc;
-    let est_mah_per_100mb = (energy_mj_per_mb * 100.0) * MAH_PER_MJ_3V85;
+    let est_mah_per_100mb = if total_data_mb >= 2.0 {
+        (energy_mj_per_mb * 100.0) * MAH_PER_MJ_3V85
+    } else {
+        0.0
+    };
 
     let sleep_wall_secs = (sc_sleep.duration_ms as f64 / 1000.0).max(0.1);
     let idle_sleep_power_mw = (idle_sleep_mj / sleep_wall_secs) + BASE_STANDBY_FLOOR_MW;
@@ -1651,4 +1655,13 @@ pub fn run_energy_survival_suite(
     };
 
     (vec![sc_4dom, sc_screen, sc_qos, sc_sleep], report)
+}
+
+#[cfg(test)]
+mod mah_calibration_tests {
+    #[test]
+    fn mah_per_mj_matches_13860_mj_per_mah() {
+        let one_mah = 13_860.0 * super::MAH_PER_MJ_3V85;
+        assert!((one_mah - 1.0).abs() < 1e-6, "got {one_mah}");
+    }
 }

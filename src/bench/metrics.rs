@@ -487,6 +487,62 @@ pub struct ProcessResourceSnapshot {
     pub current_rss_mb: f64,
     pub voluntary_ctxt_switches: u64,
     pub nonvoluntary_ctxt_switches: u64,
+    #[serde(default)]
+    pub cpu_cycles: u64,
+}
+
+#[cfg(windows)]
+pub fn windows_cycles_per_ms() -> f64 {
+    static CYCLES_PER_MS: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *CYCLES_PER_MS.get_or_init(|| {
+        extern "system" {
+            fn GetCurrentProcess() -> *mut core::ffi::c_void;
+            fn QueryProcessCycleTime(
+                h_process: *mut core::ffi::c_void,
+                cycle_time: *mut u64,
+            ) -> i32;
+        }
+        unsafe {
+            let proc_h = GetCurrentProcess();
+            let mut c0 = 0u64;
+            let _ = QueryProcessCycleTime(proc_h, &mut c0);
+            let t0 = Instant::now();
+            let mut acc = 0u64;
+            while t0.elapsed() < Duration::from_millis(4) {
+                acc = acc.wrapping_add(1);
+                std::hint::black_box(acc);
+            }
+            let mut c1 = 0u64;
+            let _ = QueryProcessCycleTime(proc_h, &mut c1);
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let d_cycles = c1.saturating_sub(c0) as f64;
+            if d_cycles > 10_000.0 && elapsed_ms > 0.5 {
+                (d_cycles / elapsed_ms).clamp(500_000.0, 8_000_000.0)
+            } else {
+                3_000_000.0
+            }
+        }
+    })
+}
+
+/// Computes delta CPU time (ms) between two process snapshots, falling back to `QueryProcessCycleTime`
+/// on Windows when coarse 15.6ms `GetProcessTimes` ticks underflow.
+pub fn diff_process_cpu_ms(p0: &ProcessResourceSnapshot, p1: &ProcessResourceSnapshot) -> f64 {
+    let tick_ms =
+        ((p1.user_cpu_ms + p1.kernel_cpu_ms) - (p0.user_cpu_ms + p0.kernel_cpu_ms)).max(0.0);
+    #[cfg(windows)]
+    {
+        if tick_ms < 32.0 && p1.cpu_cycles > p0.cpu_cycles {
+            let d_cycles = (p1.cpu_cycles - p0.cpu_cycles) as f64;
+            let sub_ms = (d_cycles / windows_cycles_per_ms()).max(0.0);
+            return if tick_ms == 0.0 {
+                sub_ms
+            } else {
+                sub_ms.max(tick_ms * 0.25)
+            };
+        }
+    }
+    tick_ms
 }
 
 /// Captures OS-level process CPU times, peak RSS, and scheduler context switches across all 5 OS families.
@@ -523,10 +579,15 @@ pub fn capture_process_resources() -> ProcessResourceSnapshot {
                 lp_kernel_time: *mut u64,
                 lp_user_time: *mut u64,
             ) -> i32;
+            fn QueryProcessCycleTime(
+                h_process: *mut core::ffi::c_void,
+                cycle_time: *mut u64,
+            ) -> i32;
         }
         let mut user_cpu_ms = 0.0;
         let mut kernel_cpu_ms = 0.0;
         let mut peak_rss_mb = current_rss_mb;
+        let mut cpu_cycles = 0u64;
         unsafe {
             let proc_h = GetCurrentProcess();
             let (mut c, mut e, mut k, mut u) = (0u64, 0u64, 0u64, 0u64);
@@ -534,6 +595,7 @@ pub fn capture_process_resources() -> ProcessResourceSnapshot {
                 user_cpu_ms = (u as f64) / 10_000.0;
                 kernel_cpu_ms = (k as f64) / 10_000.0;
             }
+            let _ = QueryProcessCycleTime(proc_h, &mut cpu_cycles);
             let mut pmc = std::mem::zeroed::<ProcessMemoryCounters>();
             pmc.cb = std::mem::size_of::<ProcessMemoryCounters>() as u32;
             if K32GetProcessMemoryInfo(proc_h, &mut pmc, pmc.cb) != 0 {
@@ -547,6 +609,7 @@ pub fn capture_process_resources() -> ProcessResourceSnapshot {
             current_rss_mb,
             voluntary_ctxt_switches: 0,
             nonvoluntary_ctxt_switches: 0,
+            cpu_cycles,
         }
     }
 
@@ -583,6 +646,7 @@ pub fn capture_process_resources() -> ProcessResourceSnapshot {
             current_rss_mb,
             voluntary_ctxt_switches: voluntary,
             nonvoluntary_ctxt_switches: nonvoluntary,
+            cpu_cycles: 0,
         }
     }
 }
@@ -859,6 +923,7 @@ pub fn capture_pid_resources(pid: u32) -> Option<ProcessResourceSnapshot> {
             current_rss_mb,
             voluntary_ctxt_switches: voluntary,
             nonvoluntary_ctxt_switches: nonvoluntary,
+            cpu_cycles: 0,
         })
     }
     #[cfg(windows)]
@@ -892,6 +957,10 @@ pub fn capture_pid_resources(pid: u32) -> Option<ProcessResourceSnapshot> {
                 lp_kernel_time: *mut u64,
                 lp_user_time: *mut u64,
             ) -> i32;
+            fn QueryProcessCycleTime(
+                h_process: *mut core::ffi::c_void,
+                cycle_time: *mut u64,
+            ) -> i32;
         }
         const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
         const PROCESS_VM_READ: u32 = 0x0010;
@@ -905,11 +974,13 @@ pub fn capture_pid_resources(pid: u32) -> Option<ProcessResourceSnapshot> {
             }
             let (mut c, mut e, mut k, mut u) = (0u64, 0u64, 0u64, 0u64);
             let got_times = GetProcessTimes(proc_h, &mut c, &mut e, &mut k, &mut u) != 0;
+            let mut cpu_cycles = 0u64;
+            let got_cycles = QueryProcessCycleTime(proc_h, &mut cpu_cycles) != 0;
             let mut pmc = std::mem::zeroed::<ProcessMemoryCounters>();
             pmc.cb = std::mem::size_of::<ProcessMemoryCounters>() as u32;
             let got_mem = K32GetProcessMemoryInfo(proc_h, &mut pmc, pmc.cb) != 0;
             CloseHandle(proc_h);
-            if !got_times && !got_mem {
+            if !got_times && !got_cycles && !got_mem {
                 return None;
             }
             let current_rss_mb = if got_mem {
@@ -929,6 +1000,7 @@ pub fn capture_pid_resources(pid: u32) -> Option<ProcessResourceSnapshot> {
                 current_rss_mb,
                 voluntary_ctxt_switches: 0,
                 nonvoluntary_ctxt_switches: 0,
+                cpu_cycles: if got_cycles { cpu_cycles } else { 0 },
             })
         }
     }
@@ -939,7 +1011,7 @@ pub fn capture_pid_resources(pid: u32) -> Option<ProcessResourceSnapshot> {
     }
 }
 
-/// Counts live OS threads belonging to `pid` on Linux/Android.
+/// Counts live OS threads belonging to `pid` across Linux, Android, and Windows.
 pub fn count_pid_threads(pid: u32) -> usize {
     if pid == 0 {
         return 0;
@@ -950,7 +1022,48 @@ pub fn count_pid_threads(pid: u32) -> usize {
             .map(|rd| rd.count())
             .unwrap_or(0)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        #[allow(non_snake_case)]
+        struct ThreadEntry32 {
+            dwSize: u32,
+            cntUsage: u32,
+            th32ThreadID: u32,
+            th32OwnerProcessID: u32,
+            tpBasePri: i32,
+            tpDeltaPri: i32,
+            dwFlags: u32,
+        }
+        extern "system" {
+            fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> *mut core::ffi::c_void;
+            fn Thread32First(h_snapshot: *mut core::ffi::c_void, lpte: *mut ThreadEntry32) -> i32;
+            fn Thread32Next(h_snapshot: *mut core::ffi::c_void, lpte: *mut ThreadEntry32) -> i32;
+            fn CloseHandle(h_object: *mut core::ffi::c_void) -> i32;
+        }
+        const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
+        let invalid = (-1isize) as *mut core::ffi::c_void;
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if snap.is_null() || snap == invalid {
+                return 0;
+            }
+            let mut te = std::mem::zeroed::<ThreadEntry32>();
+            te.dwSize = std::mem::size_of::<ThreadEntry32>() as u32;
+            let mut count = 0usize;
+            let mut ok = Thread32First(snap, &mut te);
+            while ok != 0 {
+                if te.th32OwnerProcessID == pid {
+                    count += 1;
+                }
+                te.dwSize = std::mem::size_of::<ThreadEntry32>() as u32;
+                ok = Thread32Next(snap, &mut te);
+            }
+            CloseHandle(snap);
+            count
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
     {
         0
     }
@@ -1174,4 +1287,13 @@ pub fn diff_device_hardware(
 pub fn adaptive_sample_interval(phase_dur: Duration) -> Duration {
     let ms = phase_dur.as_millis() as u64;
     Duration::from_millis((ms / 180).clamp(200, 10_000))
+}
+
+#[cfg(test)]
+mod metrics_tests {
+    #[test]
+    fn count_pid_threads_reports_live_process_threads() {
+        let count = super::count_pid_threads(std::process::id());
+        assert!(count >= 1, "expected >= 1 live thread, got {count}");
+    }
 }

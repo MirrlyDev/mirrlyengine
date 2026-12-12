@@ -923,7 +923,11 @@ fn run_blackbox_ffi_proxy_thermal(
         survival_score: ((delivery_pct * 5.0) + (wake_pct * 5.0)).round().clamp(0.0, 1000.0) as u32,
         energy_mj_per_mb,
         energy_mj_per_1k_rpc: (active_mj * 1000.0) / ok_total.max(1) as f64,
-        est_mah_per_100mb: (energy_mj_per_mb * 100.0) / (3.85 * 3.6),
+        est_mah_per_100mb: if active_mb >= 2.0 {
+            (energy_mj_per_mb * 100.0) / 13_860.0
+        } else {
+            0.0
+        },
         idle_sleep_power_mw,
         active_power_mw,
         sleep_wakeups_per_sec: sleep_ctx as f64 / sleep_wall,

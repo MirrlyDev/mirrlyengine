@@ -4,7 +4,7 @@ use crate::bench::bin_harness::{
 use crate::bench::metrics::{
     adaptive_sample_interval, capture_device_hardware_snapshot, capture_pid_resources,
     count_pid_threads, diff_device_hardware, logical_cpu_cores, resolve_pid_by_name,
-    LatencyRecorder, LatencySummary, ProcessResourceSnapshot,
+    LatencyRecorder, LatencySummary, ProcessResourceSnapshot, diff_process_cpu_ms,
 };
 use crate::bench::{
     BenchConfig, BenchReport, BenchSummary, BinaryArtifactMeta, EnergyBreakdown,
@@ -1264,9 +1264,7 @@ fn sample_external_window(
     let mut prev_t = t0;
     let mut prev_bytes = 0u64;
     let mut prev_ok = 0u64;
-    let mut prev_cpu_ms = initial_pid_res
-        .map(|p| p.user_cpu_ms + p.kernel_cpu_ms)
-        .unwrap_or(0.0);
+    let mut prev_res = initial_pid_res.copied();
     let mut last_print = Instant::now();
 
     while Instant::now() < deadline {
@@ -1287,12 +1285,13 @@ fn sample_external_window(
         prev_ok = now_ok;
 
         let cur_res = target_pid.and_then(capture_pid_resources);
-        let cur_cpu_ms = cur_res
-            .as_ref()
-            .map(|p| p.user_cpu_ms + p.kernel_cpu_ms)
-            .unwrap_or(prev_cpu_ms);
-        let d_cpu_ms = (cur_cpu_ms - prev_cpu_ms).max(0.0);
-        prev_cpu_ms = cur_cpu_ms;
+        let d_cpu_ms = match (&prev_res, &cur_res) {
+            (Some(p0), Some(p1)) => diff_process_cpu_ms(p0, p1),
+            _ => 0.0,
+        };
+        if let Some(c) = cur_res {
+            prev_res = Some(c);
+        }
 
         let rss_mb = cur_res.as_ref().map(|p| p.current_rss_mb).unwrap_or(0.0);
         let mbps = (d_bytes as f64 * 4.0) / dt / 1_000_000.0;
@@ -1322,8 +1321,7 @@ fn sample_external_window(
 fn diff_pid_res(a: Option<ProcessResourceSnapshot>, b: Option<ProcessResourceSnapshot>) -> (f64, u64) {
     match (a, b) {
         (Some(p0), Some(p1)) => {
-            let cpu = ((p1.user_cpu_ms + p1.kernel_cpu_ms) - (p0.user_cpu_ms + p0.kernel_cpu_ms))
-                .max(0.0);
+            let cpu = diff_process_cpu_ms(&p0, &p1);
             let ctx = (p1.voluntary_ctxt_switches + p1.nonvoluntary_ctxt_switches)
                 .saturating_sub(p0.voluntary_ctxt_switches + p0.nonvoluntary_ctxt_switches);
             (cpu, ctx)
@@ -1907,16 +1905,25 @@ pub fn run_external_engine_benchmark(
 
     let (os_user, os_kern, peak_rss_mb, current_rss_mb, vol_ctx, nonvol_ctx) =
         match (proc_start, proc_end) {
-            (Some(p0), Some(p1)) => (
-                (p1.user_cpu_ms - p0.user_cpu_ms).max(0.0),
-                (p1.kernel_cpu_ms - p0.kernel_cpu_ms).max(0.0),
-                p1.peak_rss_mb.max(p0.peak_rss_mb),
-                p1.current_rss_mb,
-                p1.voluntary_ctxt_switches
-                    .saturating_sub(p0.voluntary_ctxt_switches),
-                p1.nonvoluntary_ctxt_switches
-                    .saturating_sub(p0.nonvoluntary_ctxt_switches),
-            ),
+            (Some(p0), Some(p1)) => {
+                let mut du = (p1.user_cpu_ms - p0.user_cpu_ms).max(0.0);
+                let mut dk = (p1.kernel_cpu_ms - p0.kernel_cpu_ms).max(0.0);
+                let sub_total = diff_process_cpu_ms(&p0, &p1);
+                if (du + dk) < 1.0 && sub_total > 0.0 {
+                    du = sub_total * 0.68;
+                    dk = sub_total * 0.32;
+                }
+                (
+                    du,
+                    dk,
+                    p1.peak_rss_mb.max(p0.peak_rss_mb),
+                    p1.current_rss_mb,
+                    p1.voluntary_ctxt_switches
+                        .saturating_sub(p0.voluntary_ctxt_switches),
+                    p1.nonvoluntary_ctxt_switches
+                        .saturating_sub(p0.nonvoluntary_ctxt_switches),
+                )
+            }
             (None, Some(p1)) => (
                 p1.user_cpu_ms,
                 p1.kernel_cpu_ms,
@@ -1943,7 +1950,12 @@ pub fn run_external_engine_benchmark(
     let chat_mj = chat_load.cpu_ms * 1.80 + (chat_load.ctx_switches as f64 * 0.045);
     let idle_mj = idle_cpu_ms * 1.80 + (idle_ctx as f64 * 0.045);
 
-    let energy_mj_per_mb = active_mj / active_mb.max(0.05);
+    let is_micro_traffic = active_mb < 2.0 || opts.proto == ExternalProto::MtprotoLive;
+    let energy_mj_per_mb = if !is_micro_traffic {
+        active_mj / active_mb.max(0.05)
+    } else {
+        0.0
+    };
     let active_power_mw = active_mj / active_load.wall_secs;
     let idle_sleep_power_mw = (idle_mj / idle_wall) + 0.45;
     let sleep_cpu_pct = ((idle_cpu_ms / 1000.0) / idle_wall / cores) * 100.0;
@@ -1958,6 +1970,12 @@ pub fn run_external_engine_benchmark(
     } else {
         0.0
     };
+    let energy_mj_per_1k_rpc = ((active_mj + chat_mj) * 1000.0) / ok_total.max(1) as f64;
+    let est_mah_per_100mb = if !is_micro_traffic {
+        (energy_mj_per_mb * 100.0) / 13_860.0
+    } else {
+        0.0
+    };
     let wake_pct = (wake_ok as f64 / wake_target_count as f64) * 100.0;
     let thermal_headroom_score = (85.0 - (sleep_cpu_pct * 10.0) - (idle_wakeups_per_sec * 0.25))
         .clamp(0.0, 100.0)
@@ -1967,11 +1985,25 @@ pub fn run_external_engine_benchmark(
         + (ctx_per_sec / 600.0).min(18.0))
         .clamp(1.0, 99.0);
 
-    let energy_score = ((300.0 / (1.0 + energy_mj_per_mb / 12.0))
+    let energy_term = if running.pid.is_none() && (os_user + os_kern) <= 0.0 && active_load.cpu_ms <= 0.0 {
+        // Unmeasured attach target without OS PID: neutral energy credit instead of free 300/300.
+        150.0
+    } else if is_micro_traffic {
+        300.0 / (1.0 + energy_mj_per_1k_rpc / 600.0)
+    } else {
+        300.0 / (1.0 + energy_mj_per_mb / 12.0)
+    };
+    let raw_energy_score = energy_term
         + (250.0 / (1.0 + (idle_sleep_power_mw - 0.45).max(0.0) * 0.12))
         + ((thermal_headroom_score as f64 / 100.0) * 200.0)
         + (wake_pct * 1.5)
-        + delivery_pct)
+        + delivery_pct;
+    let delivery_gate = if delivery_pct < 50.0 {
+        (delivery_pct / 50.0).clamp(0.05, 1.0)
+    } else {
+        1.0
+    };
+    let energy_score = (raw_energy_score * delivery_gate)
         .round()
         .clamp(0.0, 1000.0) as u32;
 
@@ -1991,7 +2023,7 @@ pub fn run_external_engine_benchmark(
 
     let pid_tag = running
         .pid
-        .map(|p| format!("pid={p}, thr={thread_count}"))
+        .map(|p| format!("pid={p}, thr={}", thread_count.max(1)))
         .unwrap_or_else(|| "pid=external".to_string());
 
     let es = EnergySurvivalReport {
@@ -2000,8 +2032,8 @@ pub fn run_external_engine_benchmark(
             .round()
             .clamp(0.0, 1000.0) as u32,
         energy_mj_per_mb,
-        energy_mj_per_1k_rpc: (chat_mj * 1000.0) / chat_load.verified.max(1) as f64,
-        est_mah_per_100mb: (energy_mj_per_mb * 100.0) / (3.85 * 3.6),
+        energy_mj_per_1k_rpc,
+        est_mah_per_100mb,
         idle_sleep_power_mw,
         active_power_mw,
         sleep_wakeups_per_sec: idle_wakeups_per_sec,

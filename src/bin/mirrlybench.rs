@@ -261,14 +261,21 @@ fn print_report_summary(report: &BenchReport) {
         println!("SHA-256: {}", meta.sha256);
     }
     if let Some(ref pm) = report.process_metrics {
+        let ctx_label = if report.platform.os.eq_ignore_ascii_case("windows")
+            && pm.voluntary_ctxt_switches == 0
+            && pm.nonvoluntary_ctxt_switches == 0
+        {
+            "n/a (Win)".to_string()
+        } else {
+            format!("{}/{}", pm.voluntary_ctxt_switches, pm.nonvoluntary_ctxt_switches)
+        };
         println!(
-            "OS Process: cpu_total={:.1}ms (user={:.1}ms kernel={:.1}ms) | peak_rss={:.1} MB | ctxt_sw={}/{}",
+            "OS Process: cpu_total={:.1}ms (user={:.1}ms kernel={:.1}ms) | peak_rss={:.1} MB | ctxt_sw={}",
             pm.os_cpu_total_ms,
             pm.os_cpu_user_ms,
             pm.os_cpu_kernel_ms,
             pm.peak_rss_mb,
-            pm.voluntary_ctxt_switches,
-            pm.nonvoluntary_ctxt_switches
+            ctx_label
         );
     }
     if let Some(ref hw) = report.device_hardware {
@@ -338,11 +345,16 @@ fn print_report_summary(report: &BenchReport) {
             "\n=== Energy & Survival Report (Energy: {}/1000 | Survival: {}/1000) ===",
             es.energy_score, es.survival_score
         );
+        let mah_str = if es.est_mah_per_100mb > 0.0 {
+            format!("{:.2} mAh/100MB", es.est_mah_per_100mb)
+        } else {
+            "n/a (<2 MB)".to_string()
+        };
         println!(
-            "Cost: {:.2} mJ/MB | {:.2} mJ/1k RPC | {:.2} mAh/100MB | Active={:.0} mW | Sleep={:.1} mW ({:.2} wakeups/s, {:.2}% CPU)",
+            "Cost: {:.2} mJ/MB | {:.2} mJ/1k RPC | {} | Active={:.0} mW | Sleep={:.1} mW ({:.2} wakeups/s, {:.2}% CPU)",
             es.energy_mj_per_mb,
             es.energy_mj_per_1k_rpc,
-            es.est_mah_per_100mb,
+            mah_str,
             es.active_power_mw,
             es.idle_sleep_power_mw,
             es.sleep_wakeups_per_sec,
@@ -527,12 +539,14 @@ fn print_binary_comparison(a: &BenchReport, b: &BenchReport) {
             eb.energy_mj_per_mb,
             pct_delta(ea.energy_mj_per_mb, eb.energy_mj_per_mb)
         );
-        println!(
-            "Battery mAh/100MB: A={:.2} | B={:.2} | delta={:+.1}% (lower better)",
-            ea.est_mah_per_100mb,
-            eb.est_mah_per_100mb,
-            pct_delta(ea.est_mah_per_100mb, eb.est_mah_per_100mb)
-        );
+        if ea.est_mah_per_100mb > 0.0 || eb.est_mah_per_100mb > 0.0 {
+            println!(
+                "Battery mAh/100MB: A={:.2} | B={:.2} | delta={:+.1}% (lower better)",
+                ea.est_mah_per_100mb,
+                eb.est_mah_per_100mb,
+                pct_delta(ea.est_mah_per_100mb, eb.est_mah_per_100mb)
+            );
+        }
         println!(
             "Energy mJ/1k RPC : A={:.1} | B={:.1} | delta={:+.1}% (lower better)",
             ea.energy_mj_per_1k_rpc,
@@ -646,16 +660,20 @@ fn print_binary_comparison(a: &BenchReport, b: &BenchReport) {
         );
         let ctxt_a = pa.voluntary_ctxt_switches + pa.nonvoluntary_ctxt_switches;
         let ctxt_b = pb.voluntary_ctxt_switches + pb.nonvoluntary_ctxt_switches;
-        println!(
-            "OS Ctxt Switches : A={} | B={} | delta={:+.1}% (vol {}->{}, nonvol {}->{})",
-            ctxt_a,
-            ctxt_b,
-            pct_delta(ctxt_a as f64, ctxt_b as f64),
-            pa.voluntary_ctxt_switches,
-            pb.voluntary_ctxt_switches,
-            pa.nonvoluntary_ctxt_switches,
-            pb.nonvoluntary_ctxt_switches
-        );
+        if ctxt_a > 0 || ctxt_b > 0 {
+            println!(
+                "OS Ctxt Switches : A={} | B={} | delta={:+.1}% (vol {}->{}, nonvol {}->{})",
+                ctxt_a,
+                ctxt_b,
+                pct_delta(ctxt_a as f64, ctxt_b as f64),
+                pa.voluntary_ctxt_switches,
+                pb.voluntary_ctxt_switches,
+                pa.nonvoluntary_ctxt_switches,
+                pb.nonvoluntary_ctxt_switches
+            );
+        } else {
+            println!("OS Ctxt Switches : n/a (not exposed on {})", a.platform.os);
+        }
     }
     println!(
         "Peak RSS MB      : A={:.1} | B={:.1} | delta={:+.1}%",

@@ -918,6 +918,12 @@
     return Number(n).toFixed(d);
   }
 
+  function fmtSpeed(mbps) {
+    const v = Number(mbps || 0);
+    if (v > 0 && v < 1.0) return `${fmt(v * 1000.0, 1)} Kbps`;
+    return `${fmt(v, 1)} Mbps`;
+  }
+
   function escapeHtml(str) {
     return String(str ?? '')
       .replace(/&/g, '&amp;')
@@ -1170,7 +1176,7 @@
     const micro0 = (rep.micro_results || [])[0];
     const throughputPts = Math.min(450, (s.sustained_mbps || 0) * 0.85);
     const chatPts = Math.min(220, (s.chat_rps || 0) * 0.15);
-    const latencyPts = (s.p99_ms || 0) > 0 ? 160.0 / (1.0 + s.p99_ms * 0.05) : 100.0;
+    const latencyPts = (s.p99_ms || 0) > 0 ? 160.0 / (1.0 + s.p99_ms * 0.05) : 0.0;
     const stabilityPts = Math.max(0, Math.min(110, (s.throttling_ratio || 0) * 100.0));
     const microPts = micro0 ? Math.min(120, (micro0.throughput_mbps || 0) / 150.0) : 0;
     const total = Math.round(throughputPts + chatPts + latencyPts + stabilityPts + microPts);
@@ -1178,9 +1184,9 @@
       total,
       reported: Math.round(s.score || total),
       pillars: [
-        { name: 'Устойчивый медиапоток', pts: throughputPts, max: 450, color: '#00f5d4', note: `${fmt(s.sustained_mbps, 1)} Mbps` },
+        { name: 'Устойчивый медиапоток', pts: throughputPts, max: 450, color: '#00f5d4', note: fmtSpeed(s.sustained_mbps || 0) },
         { name: 'Пропускная способность Chat RPC', pts: chatPts, max: 220, color: '#00ff87', note: `${fmt(s.chat_rps, 0)} rps` },
-        { name: 'Хвостовая задержка p99', pts: latencyPts, max: 160, color: '#b388ff', note: `${fmt(s.p99_ms, 2)} мс` },
+        { name: 'Хвостовая задержка p99', pts: latencyPts, max: 160, color: '#b388ff', note: (s.p99_ms || 0) > 0 ? `${fmt(s.p99_ms, 2)} мс` : '—' },
         { name: 'Стабильность под нагрузкой', pts: stabilityPts, max: 110, color: '#ffa000', note: `${fmt((s.throttling_ratio || 0) * 100, 0)}%` },
         { name: 'Криптоядро AES-256-CTR', pts: microPts, max: 120, color: '#00f5d4', note: micro0 ? `${fmt(micro0.throughput_mbps, 0)} Mbps` : 'нет' }
       ]
@@ -1256,8 +1262,8 @@
     const kpis = [
       {
         label: 'Медиапоток',
-        val: `${fmt(a.sustained_mbps, 1)} Mbps`,
-        sub: cmp ? `B: ${fmt(bSum.sustained_mbps, 1)} Mbps · ${deltaPct(a.sustained_mbps, bSum.sustained_mbps).toFixed(1)}%` : `Пик ${fmt(a.peak_mbps, 1)} Mbps`
+        val: fmtSpeed(a.sustained_mbps),
+        sub: cmp ? `B: ${fmtSpeed(bSum.sustained_mbps)} · ${deltaPct(a.sustained_mbps, bSum.sustained_mbps).toFixed(1)}%` : `Пик ${fmtSpeed(a.peak_mbps)}`
       },
       {
         label: 'Чат RPC',
@@ -1362,7 +1368,10 @@
       }
       if (pm) {
         lines.push(`<div>OS CPU: <strong>${fmt(pm.os_cpu_total_ms, 1)} мс</strong> · user ${fmt(pm.os_cpu_user_ms, 1)} · kernel ${fmt(pm.os_cpu_kernel_ms, 1)} · Peak RSS: <strong>${fmt(pm.peak_rss_mb, 1)} МБ</strong></div>`);
-        lines.push(`<div>Переключения контекста ОС: <strong>${pm.voluntary_ctxt_switches}</strong> добр. · <strong>${pm.nonvoluntary_ctxt_switches}</strong> вытесн.</div>`);
+        const ctxTotal = (pm.voluntary_ctxt_switches || 0) + (pm.nonvoluntary_ctxt_switches || 0);
+        lines.push(ctxTotal > 0
+          ? `<div>Переключения контекста ОС: <strong>${pm.voluntary_ctxt_switches}</strong> добр. · <strong>${pm.nonvoluntary_ctxt_switches}</strong> вытесн.</div>`
+          : `<div>Переключения контекста ОС: <strong>n/a (Windows)</strong></div>`);
       } else {
         lines.push(`<div>OS RSS пик: <strong>${fmt(rep.summary?.peak_rss_mb, 1)} МБ</strong> · поток ${rep.platform?.worker_threads || '?'}</div>`);
       }
@@ -1391,7 +1400,7 @@
       const pB = reportB.process_metrics;
       const cells = [
         { label: 'Индекс стенда', val: `${sA.score} vs ${sB.score}`, sub: fmtDeltaTag(deltaPct(sA.score, sB.score), true) + ' разница B к A' },
-        { label: 'Поток Mbps', val: `${fmt(sA.sustained_mbps, 1)} vs ${fmt(sB.sustained_mbps, 1)}`, sub: fmtDeltaTag(deltaPct(sA.sustained_mbps, sB.sustained_mbps), true) + ' медиапоток' },
+        { label: 'Скорость потока', val: `${fmtSpeed(sA.sustained_mbps)} vs ${fmtSpeed(sB.sustained_mbps)}`, sub: fmtDeltaTag(deltaPct(sA.sustained_mbps, sB.sustained_mbps), true) + ' медиапоток' },
         { label: 'Чат RPS', val: `${fmt(sA.chat_rps, 0)} vs ${fmt(sB.chat_rps, 0)}`, sub: fmtDeltaTag(deltaPct(sA.chat_rps, sB.chat_rps), true) + ' мелкий RPC' },
         { label: 'Задержка p99', val: `${fmt(sA.p99_ms, 2)} vs ${fmt(sB.p99_ms, 2)} мс`, sub: fmtDeltaTag(deltaPct(sA.p99_ms, sB.p99_ms), false) + ' хвост латентности' },
         { label: 'CPU мс / МБ', val: `${fmt(sA.cpu_ms_per_mb, 2)} vs ${fmt(sB.cpu_ms_per_mb, 2)}`, sub: fmtDeltaTag(deltaPct(sA.cpu_ms_per_mb, sB.cpu_ms_per_mb), false) + ' стоимость 1 МБ' },
@@ -1439,13 +1448,21 @@
           ? fmtDeltaTag(deltaPct(esA.energy_score, esB.energy_score), true) + ` · Выживание ${esA.survival_score}/${esB.survival_score}`
           : `Выживаемость ${base.survival_score} / 1000`
       },
-      {
-        label: 'Цена 1 МБ мДж',
-        val: esA && esB ? `${fmt(esA.energy_mj_per_mb, 2)} против ${fmt(esB.energy_mj_per_mb, 2)}` : `${fmt(base.energy_mj_per_mb, 2)} мДж/МБ`,
-        sub: esA && esB
-          ? fmtDeltaTag(deltaPct(esA.energy_mj_per_mb, esB.energy_mj_per_mb), false) + ` · ${fmt(esA.est_mah_per_100mb, 2)}/${fmt(esB.est_mah_per_100mb, 2)} mAh/100MB`
-          : `Расход ${fmt(base.est_mah_per_100mb, 2)} mAh на 100 МБ`
-      },
+      (esA && esB ? (esA.energy_mj_per_mb <= 0 && esB.energy_mj_per_mb <= 0) : ((base.energy_mj_per_mb || 0) <= 0))
+        ? {
+            label: 'Цена 1k RPC мДж',
+            val: esA && esB ? `${fmt(esA.energy_mj_per_1k_rpc, 1)} против ${fmt(esB.energy_mj_per_1k_rpc, 1)}` : `${fmt(base.energy_mj_per_1k_rpc, 1)} мДж/1k`,
+            sub: esA && esB
+              ? fmtDeltaTag(deltaPct(esA.energy_mj_per_1k_rpc, esB.energy_mj_per_1k_rpc), false) + ' на 1000 чат-RPC'
+              : `Мощность ${fmt(base.active_power_mw, 0)} мВт · микро-трафик`
+          }
+        : {
+            label: 'Цена 1 МБ мДж',
+            val: esA && esB ? `${fmt(esA.energy_mj_per_mb, 2)} против ${fmt(esB.energy_mj_per_mb, 2)}` : `${fmt(base.energy_mj_per_mb, 2)} мДж/МБ`,
+            sub: esA && esB
+              ? fmtDeltaTag(deltaPct(esA.energy_mj_per_mb, esB.energy_mj_per_mb), false) + (esA.est_mah_per_100mb > 0 || esB.est_mah_per_100mb > 0 ? ` · ${fmt(esA.est_mah_per_100mb, 2)}/${fmt(esB.est_mah_per_100mb, 2)} mAh/100MB` : '')
+              : (base.est_mah_per_100mb > 0 ? `Расход ${fmt(base.est_mah_per_100mb, 2)} mAh на 100 МБ` : 'Без экстраполяции mAh (<2 МБ)')
+          },
       {
         label: 'Сон и будильники',
         val: esA && esB ? `${fmt(esA.idle_sleep_power_mw, 1)} против ${fmt(esB.idle_sleep_power_mw, 1)} мВт` : `${fmt(base.idle_sleep_power_mw, 1)} мВт`,
@@ -1491,12 +1508,15 @@
     const wrap = $('energyCompareTableWrap');
     if (esA && esB) {
       wrap.classList.remove('hidden');
+      const sAm = reportA.summary?.sustained_mbps || 0;
+      const sBm = reportB.summary?.sustained_mbps || 0;
+      const subMbpsRow = Math.max(sAm, sBm) > 0 && Math.max(sAm, sBm) < 1.0;
       const rowsDef = [
         { name: 'Индекс стенда · общий балл (из 1060)', a: reportA.summary?.score || 0, b: reportB.summary?.score || 0, d: 0, higher: true, unit: ' б.' },
         { name: 'Индекс энергоэффективности · из 1000', a: esA.energy_score, b: esB.energy_score, d: 0, higher: true, unit: ' б.' },
         { name: 'Индекс выживаемости и доставки · из 1000', a: esA.survival_score, b: esB.survival_score, d: 0, higher: true, unit: ' б.' },
-        { name: 'Удельная энергия трафика мДж/МБ', a: esA.energy_mj_per_mb, b: esB.energy_mj_per_mb, d: 2, higher: false, unit: ' мДж' },
-        { name: 'Расход батареи на 100 МБ', a: esA.est_mah_per_100mb, b: esB.est_mah_per_100mb, d: 2, higher: false, unit: ' mAh' },
+        ...(esA.energy_mj_per_mb > 0 || esB.energy_mj_per_mb > 0 ? [{ name: 'Удельная энергия трафика мДж/МБ', a: esA.energy_mj_per_mb, b: esB.energy_mj_per_mb, d: 2, higher: false, unit: ' мДж' }] : []),
+        ...(esA.est_mah_per_100mb > 0 || esB.est_mah_per_100mb > 0 ? [{ name: 'Расход батареи на 100 МБ', a: esA.est_mah_per_100mb, b: esB.est_mah_per_100mb, d: 2, higher: false, unit: ' mAh' }] : []),
         { name: 'Энергия 1000 RPC сообщений', a: esA.energy_mj_per_1k_rpc, b: esB.energy_mj_per_1k_rpc, d: 2, higher: false, unit: ' мДж' },
         { name: 'Активная мощность под потоком', a: esA.active_power_mw, b: esB.active_power_mw, d: 0, higher: false, unit: ' мВт' },
         { name: 'Мощность в режиме сна · Screen OFF', a: esA.idle_sleep_power_mw, b: esB.idle_sleep_power_mw, d: 1, higher: false, unit: ' мВт' },
@@ -1505,7 +1525,7 @@
         { name: 'Баланс распределения Flowseal', a: esA.flowseal_4domain_balance_pct, b: esB.flowseal_4domain_balance_pct, d: 1, higher: true, unit: '%' },
         { name: 'Выживаемость Screen OFF -> Screen ON', a: esA.screen_wake_survival_pct, b: esB.screen_wake_survival_pct, d: 1, higher: true, unit: '%' },
         { name: 'Задержка первого байта Wake TTR p99', a: esA.wake_first_byte_p99_ms, b: esB.wake_first_byte_p99_ms, d: 2, higher: false, unit: ' мс' },
-        { name: 'Устойчивый поток (Sustained)', a: reportA.summary?.sustained_mbps || 0, b: reportB.summary?.sustained_mbps || 0, d: 1, higher: true, unit: ' Mbps' },
+        { name: 'Устойчивый поток (Sustained)', a: subMbpsRow ? sAm * 1000.0 : sAm, b: subMbpsRow ? sBm * 1000.0 : sBm, d: 1, higher: true, unit: subMbpsRow ? ' Kbps' : ' Mbps' },
         { name: 'Чат RPC/с', a: reportA.summary?.chat_rps || 0, b: reportB.summary?.chat_rps || 0, d: 0, higher: true, unit: ' rps' },
         { name: 'Задержка прокси p99', a: reportA.summary?.p99_ms || 0, b: reportB.summary?.p99_ms || 0, d: 2, higher: false, unit: ' мс' },
         { name: 'Цена CPU на 1 МБ трафика', a: reportA.summary?.cpu_ms_per_mb || 0, b: reportB.summary?.cpu_ms_per_mb || 0, d: 2, higher: false, unit: ' мс' },
@@ -2391,7 +2411,7 @@
 
     const rows = scenarios.map((s) => {
       const sb = bMap.get(s.id);
-      const speedB = sb ? ` <div class="group-note" style="color:#b388ff">${fmt(sb.throughput_mbps, 1)} Mbps</div>` : '';
+      const speedB = sb ? ` <div class="group-note" style="color:#b388ff">${fmtSpeed(sb.throughput_mbps)}</div>` : '';
       const rpsB = sb ? ` <div class="group-note" style="color:#b388ff">${fmt(sb.rps, 0)}</div>` : '';
       const p99B = sb ? ` <div class="group-note" style="color:#b388ff">${fmt(sb.latency_p99_ms, 2)}</div>` : '';
       const cpuB = sb ? ` <div class="group-note" style="color:#b388ff">${fmt(sb.cpu_ms_per_mb, 2)}</div>` : '';
@@ -2405,7 +2425,7 @@
       const errCls = s.errors > 0 && !isFaultScenario ? 'delta-warn' : '';
       return `<tr>
         <td>${suiteBadge}<strong>${escapeHtml(s.label)}</strong><div class="group-note">${escapeHtml(s.transport)} · ${escapeHtml(s.uplink)}</div></td>
-        <td class="num">${fmt(s.throughput_mbps, 1)} Mbps${speedB}</td>
+        <td class="num">${fmtSpeed(s.throughput_mbps)}${speedB}</td>
         <td class="num">${fmt(s.rps, 0)}${rpsB}</td>
         <td class="num">${fmt(s.latency_p50_ms, 2)}</td>
         <td class="num">${fmt(s.latency_p99_ms, 2)}${p99B}</td>
