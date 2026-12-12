@@ -325,6 +325,12 @@ pub fn run_mirrly_so_server(
             let f: FnSetInt = std::mem::transmute(p);
             f(0);
         }
+        if let Some(p) = lib.get_raw_sym("SetCfProxyCacheDir") {
+            let f: unsafe extern "C" fn(*const c_char) = std::mem::transmute(p);
+            if let Ok(c_dir) = CString::new(std::env::temp_dir().to_string_lossy().as_ref()) {
+                f(c_dir.as_ptr());
+            }
+        }
 
         let host = CString::new("127.0.0.1").unwrap();
         let empty = CString::new("").unwrap();
@@ -405,12 +411,6 @@ pub fn run_mirrly_so_server(
                     } else {
                         port
                     };
-                    if let Some(p) = lib.get_raw_sym("SetCfProxyCacheDir") {
-                        let f: unsafe extern "C" fn(*const c_char) = std::mem::transmute(p);
-                        if let Ok(c_dir) = CString::new(std::env::temp_dir().to_string_lossy().as_ref()) {
-                            f(c_dir.as_ptr());
-                        }
-                    }
                     if let Some(p) = lib.get_raw_sym("SetFakeTlsDomain") {
                         let f: unsafe extern "C" fn(*const c_char) = std::mem::transmute(p);
                         let dom = domain_opt.as_deref().unwrap_or("");
@@ -487,6 +487,19 @@ pub fn run_mirrly_so_server(
         }
     }
     Ok(())
+}
+
+fn attach_parent_death_signal(cmd: &mut Command) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        cmd.pre_exec(|| {
+            let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            Ok(())
+        });
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let _ = cmd;
 }
 
 struct ChildGuard {
@@ -574,7 +587,6 @@ fn start_target(
                 return Err(format!("shared library not found: {}", so_path.display()));
             }
             let sha256 = file_sha256_hex(so_path)?;
-            let serve_port = pick_ephemeral_port()?;
             let exe = std::env::current_exe()
                 .map_err(|e| format!("resolve mirrlybench path: {e}"))?;
             let mut cmd = Command::new(exe);
@@ -583,12 +595,13 @@ fn start_target(
                 .arg("--proto")
                 .arg(proto.as_str())
                 .arg("--serve-port")
-                .arg(serve_port.to_string())
+                .arg("0")
                 .arg("--secret")
                 .arg(secret_full)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
+            attach_parent_death_signal(&mut cmd);
 
             let mut child = cmd
                 .spawn()
@@ -600,24 +613,48 @@ fn start_target(
                 .take()
                 .ok_or_else(|| "missing stdout pipe".to_string())?;
             let mut reader = BufReader::new(stdout);
-            let mut line = String::new();
-            let read_ok = reader
-                .read_line(&mut line)
-                .map_err(|e| format!("read helper readiness: {e}"))?;
-            if read_ok == 0 {
-                let _ = child.kill();
-                let mut err_txt = String::new();
-                if let Some(mut se) = child.stderr.take() {
-                    let _ = se.read_to_string(&mut err_txt);
+            let wait_deadline = Instant::now() + Duration::from_secs(12);
+            let mut bound_port: Option<u16> = None;
+            let mut seen_lines = Vec::new();
+            while Instant::now() < wait_deadline {
+                let mut line = String::new();
+                let n = reader
+                    .read_line(&mut line)
+                    .map_err(|e| format!("read helper readiness: {e}"))?;
+                if n == 0 {
+                    break;
                 }
-                let _ = child.wait();
-                return Err(format!("mirrly-so helper failed: {}", err_txt.trim()));
+                let trimmed = line.trim();
+                if let Some(p) = trimmed
+                    .strip_prefix("MIRRLY_SERVE_READY ")
+                    .and_then(|rest| rest.trim().parse::<u16>().ok())
+                {
+                    bound_port = Some(p);
+                    break;
+                }
+                if !trimmed.is_empty() && seen_lines.len() < 8 {
+                    seen_lines.push(trimmed.to_string());
+                }
             }
-            let bound_port: u16 = line
-                .trim()
-                .strip_prefix("MIRRLY_SERVE_READY ")
-                .and_then(|p| p.parse().ok())
-                .ok_or_else(|| format!("unexpected helper line: {}", line.trim()))?;
+            let bound_port = match bound_port {
+                Some(p) => p,
+                None => {
+                    let _ = child.kill();
+                    let mut err_txt = String::new();
+                    if let Some(mut se) = child.stderr.take() {
+                        let _ = se.read_to_string(&mut err_txt);
+                    }
+                    let _ = child.wait();
+                    let detail = err_txt.trim();
+                    return Err(if detail.is_empty() && !seen_lines.is_empty() {
+                        format!("unexpected helper output: {}", seen_lines.join(" | "))
+                    } else if detail.is_empty() {
+                        "mirrly-so helper exited or timed out before ready".to_string()
+                    } else {
+                        format!("mirrly-so helper failed: {detail}")
+                    });
+                }
+            };
 
             let addr: SocketAddr = format!("127.0.0.1:{bound_port}").parse().unwrap();
             Ok(RunningTarget {
@@ -668,6 +705,7 @@ fn start_target(
             cmd.stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped());
+            attach_parent_death_signal(&mut cmd);
             let mut child = cmd
                 .spawn()
                 .map_err(|e| format!("spawn {} failed: {e}", path.display()))?;
@@ -710,6 +748,7 @@ fn start_target(
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped());
+            attach_parent_death_signal(&mut cmd);
             let mut child = cmd
                 .spawn()
                 .map_err(|e| format!("spawn command '{}': {e}", tokens[0]))?;
@@ -1390,10 +1429,15 @@ fn sample_external_window(
             last_print = Instant::now();
             let frac = (t0.elapsed().as_secs_f64() / duration.as_secs_f64().max(0.1)).clamp(0.0, 1.0);
             let pct = (pct_start + frac * pct_span).clamp(0.0, 99.0);
-            println!("[external] {phase_tag} {pct:.1}% ({mbps:.1} Mbps)");
+            emit_progress(pct, phase_tag, &format!("({mbps:.1} Mbps)"));
         }
     }
     timeseries
+}
+
+fn emit_progress(pct: f64, phase: &str, detail: &str) {
+    println!("[progress] pct={:.1} phase={phase} {detail}", pct.clamp(0.0, 100.0));
+    let _ = std::io::stdout().flush();
 }
 
 fn diff_pid_res(a: Option<ProcessResourceSnapshot>, b: Option<ProcessResourceSnapshot>) -> (f64, u64) {
@@ -2599,6 +2643,7 @@ pub fn run_external_engine_benchmark(
 
     let live_use_faketls = secret_full.to_ascii_lowercase().starts_with("ee");
     if opts.proto.is_live_telegram() {
+        emit_progress(3.0, "warmup", "connecting");
         let warm_deadline = Instant::now() + Duration::from_millis(3200);
         for _ in 0..3 {
             if Instant::now() >= warm_deadline {
@@ -2799,10 +2844,17 @@ pub fn run_external_engine_benchmark(
     };
 
     // 3. Idle dormancy (catches GC cycles, background timers, keepalive ticks)
-    println!("[external] idle_sleep 85.0%");
     let idle_p0 = running.pid.and_then(capture_pid_resources);
     let idle_t0 = Instant::now();
-    std::thread::sleep(Duration::from_secs_f64(idle_secs));
+    let idle_target = Duration::from_secs_f64(idle_secs);
+    emit_progress(83.0, "idle_sleep", &format!("0/{:.0}s", idle_secs));
+    while idle_t0.elapsed() < idle_target {
+        let rem = idle_target.saturating_sub(idle_t0.elapsed());
+        std::thread::sleep(Duration::from_secs(1).min(rem));
+        let el = idle_t0.elapsed().as_secs_f64().min(idle_secs);
+        let frac = (el / idle_secs.max(0.1)).clamp(0.0, 1.0);
+        emit_progress(83.0 + 11.0 * frac, "idle_sleep", &format!("{:.0}/{:.0}s", el, idle_secs));
+    }
     let idle_wall = idle_t0.elapsed().as_secs_f64().max(0.1);
     let idle_p1 = running.pid.and_then(capture_pid_resources);
     let (idle_cpu_ms, idle_ctx) = diff_pid_res(idle_p0, idle_p1);
@@ -2817,6 +2869,11 @@ pub fn run_external_engine_benchmark(
     let mut wake_ok = 0u64;
     let mut wake_rec = LatencyRecorder::new(64);
     for wi in 0..wake_target_count {
+        emit_progress(
+            94.0 + 5.0 * ((wi + 1) as f64 / wake_target_count.max(1) as f64),
+            "wake_reconnect",
+            &format!("{}/{}", wi + 1, wake_target_count),
+        );
         let wt0 = Instant::now();
         let ok = match opts.proto {
             ExternalProto::Socks5 => {

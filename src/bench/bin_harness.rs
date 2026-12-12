@@ -1230,15 +1230,25 @@ pub fn run_external_binary_worker(
         };
         if (env.progress_percent - last_pct).abs() >= 2.0 {
             last_pct = env.progress_percent;
-            eprint!(
-                "\r  [{:<22}] {:5.1}% {:<24}   ",
-                bin_path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-                env.progress_percent,
-                env.phase
-            );
+            if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+                eprint!(
+                    "\r  [{:<22}] {:5.1}% {:<24}   ",
+                    bin_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    env.progress_percent,
+                    env.phase
+                );
+                let _ = std::io::stderr().flush();
+            } else {
+                println!(
+                    "[progress] pct={:.1} phase={}",
+                    env.progress_percent.clamp(0.0, 100.0),
+                    env.phase
+                );
+                let _ = std::io::stdout().flush();
+            }
         }
         match env.state.as_str() {
             "completed" => {

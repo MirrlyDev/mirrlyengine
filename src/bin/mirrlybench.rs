@@ -1147,6 +1147,7 @@ fn main() {
             std::env::consts::OS,
             std::env::consts::ARCH
         );
+        let _ = std::io::stdout().flush();
         let opts = ExternalEngineOptions {
             proto,
             secret: secret.clone(),
@@ -1313,6 +1314,7 @@ fn main() {
             std::env::consts::ARCH,
             cfg.inject_rtt_ms
         );
+        let _ = std::io::stdout().flush();
         let (report, json) = match spawn_isolated_binary_worker(
             bin_path,
             &cfg,
@@ -1343,20 +1345,30 @@ fn main() {
         std::env::consts::ARCH,
         cfg.inject_rtt_ms
     );
+    let _ = std::io::stdout().flush();
 
     let progress: ProgressSink = Arc::new(|phase, idx, total, pct, mbps, rps, p50, p99, cpu| {
-        eprint!(
-            "\r[{}/{} {:5.1}%] {:<24} {:6.1} Mbps | {:6.0} rps | p50={:5.2}ms p99={:5.2}ms | eng_cpu={:5.1}%   ",
-            idx + 1,
-            total,
-            pct,
-            phase,
-            mbps,
-            rps,
-            p50,
-            p99,
-            cpu
-        );
+        if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+            eprint!(
+                "\r[{}/{} {:5.1}%] {:<24} {:6.1} Mbps | {:6.0} rps | p50={:5.2}ms p99={:5.2}ms | eng_cpu={:5.1}%   ",
+                idx + 1,
+                total,
+                pct,
+                phase,
+                mbps,
+                rps,
+                p50,
+                p99,
+                cpu
+            );
+            let _ = std::io::stderr().flush();
+        } else {
+            println!(
+                "[progress] pct={:.1} phase={phase} ({mbps:.1} Mbps)",
+                pct.clamp(0.0, 100.0)
+            );
+            let _ = std::io::stdout().flush();
+        }
     });
 
     let mut report = match run_blocking(cfg, CancellationToken::new(), Some(progress)) {
