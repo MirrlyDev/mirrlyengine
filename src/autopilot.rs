@@ -317,6 +317,15 @@ fn persist_cache_to_disk() {
     }
 }
 
+fn strip_ephemeral_thermal_fields(profile: &mut CalibratedProfile) {
+    // Hardware temperature/drain telemetry is ephemeral; never cache yesterday's thermal level.
+    profile.qos_level = 0;
+    profile.device_temp_tenths_c = 0;
+    profile.current_draw_ma = 0;
+    profile.heat_rate_tenths_per_min = 0;
+    profile.adaptive_qos_trigger_reason = "thermal_ok".to_string();
+}
+
 pub fn lookup_cached_profile(network_key: &str, local_mode: &str) -> Option<CalibratedProfile> {
     ensure_cache_loaded();
     let key = cache_composite_key(network_key, local_mode);
@@ -326,11 +335,14 @@ pub fn lookup_cached_profile(network_key: &str, local_mode: &str) -> Option<Cali
     if entry.updated_at_ms > 0 && now.saturating_sub(entry.updated_at_ms) > CACHE_TTL_MS {
         return None;
     }
-    Some(entry.clone())
+    let mut cleaned = entry.clone();
+    strip_ephemeral_thermal_fields(&mut cleaned);
+    Some(cleaned)
 }
 
-pub fn save_cached_profile(profile: CalibratedProfile) {
+pub fn save_cached_profile(mut profile: CalibratedProfile) {
     ensure_cache_loaded();
+    strip_ephemeral_thermal_fields(&mut profile);
     let key = cache_composite_key(&profile.network_key, &profile.local_mode);
     {
         let mut store = CACHE_STORE.write();
@@ -394,7 +406,8 @@ pub fn apply_calibrated_profile(profile: &CalibratedProfile) {
     crate::config::set_socks5_safe_media_handshake_enabled(profile.socks5_safe_media_handshake);
     crate::config::set_media_gateway_mode(profile.media_gateway_mode);
     crate::config::set_dial_throttling_enabled(profile.dial_throttling);
-    crate::config::set_battery_qos_level(if profile.adaptive_qos { profile.qos_level } else { 0 });
+    // Keep HOST_QOS_LEVEL under host control; transient thermal throttling is managed
+    // dynamically by RuntimeThermalEvaluator with 60s cooldown hysteresis.
 
     let mut net_prof = crate::network_profile::get_profile();
     net_prof.ip_family_preference = profile.ip_family_preference.clone();
@@ -730,6 +743,16 @@ pub fn get_auto_calibration_status_json() -> String {
     serde_json::to_string(&guard.status).unwrap_or_else(|_| "{}".to_string())
 }
 
+/// Non-blocking snapshot `(enabled, diagnosis_code, tspu_16kb_detected)` for live telemetry.
+pub fn get_live_diagnosis_snapshot() -> (bool, String, bool) {
+    let enabled = is_auto_pilot_enabled();
+    let guard = ACTIVE_RUN.lock();
+    match guard.status.applied_profile.as_ref() {
+        Some(ap) => (enabled, ap.diagnosis_code.clone(), ap.tspu_16kb_detected),
+        None => (enabled, "IDLE".to_string(), false),
+    }
+}
+
 pub fn cancel_auto_calibration() {
     let mut guard = ACTIVE_RUN.lock();
     guard.cancel.cancel();
@@ -814,21 +837,32 @@ pub fn record_runtime_stall(bytes_before_stall: u64) {
         return;
     }
     crate::lwarn!(
-        "[AutoPilot] Runtime TSPU 16KB cutoff detected (~{} KB); marking profile degraded",
+        "[AutoPilot] Runtime TSPU 16KB cutoff detected (~{} KB); hardening DPI split/padding and disabling optimistic SOCKS5",
         bytes_before_stall / 1024
     );
+    crate::ws::set_tls_client_hello_split_enabled(true);
+    crate::config::set_tls_split_all_domains_enabled(true);
+    crate::config::set_tls_record_fragment_enabled(true);
+    crate::ws::set_tls_record_padding_enabled(true);
+    crate::config::SOCKS5_OPTIMISTIC_RESPONSE.store(false, Ordering::Relaxed);
+
     let mut updated = None;
     {
         let mut guard = ACTIVE_RUN.lock();
         if let Some(ref mut ap) = guard.status.applied_profile {
+            ap.tls_client_hello_split = true;
+            ap.tls_split_all_domains = true;
+            ap.tls_record_fragment = true;
+            ap.tls_record_padding = true;
+            ap.socks5_optimistic = false;
             ap.tspu_16kb_detected = true;
             ap.diagnosis_code = "TSPU_CDN_THROTTLED".to_string();
             ap.diagnosis_detail = format!("runtime stall around {} KB", bytes_before_stall / 1024);
             ap.updated_at_ms = now_epoch_ms();
             ap.decisions.push(AutoPilotDecision {
-                code: "tspu_16kb_runtime_detected".to_string(),
-                setting: "tspu_16kb_detected".to_string(),
-                value: format!("{} KB", bytes_before_stall / 1024),
+                code: "tspu_16kb_runtime_hardened".to_string(),
+                setting: "dpi_and_socks5_optimistic".to_string(),
+                value: format!("{} KB -> hardened", bytes_before_stall / 1024),
                 metric_ms: bytes_before_stall as i64,
             });
             ap.applied_settings = build_applied_settings_snapshot(ap);
@@ -843,7 +877,11 @@ pub fn record_runtime_stall(bytes_before_stall: u64) {
 /// Steps WebSocket Keep-Alive down (`60 -> 30 -> 15`) when repeated idle NAT
 /// heartbeat timeouts indicate aggressive carrier/router NAT closing idle TCP sockets.
 pub fn record_idle_nat_drop() {
-    if !is_auto_pilot_enabled() {
+    if !is_auto_pilot_enabled()
+        || !crate::config::is_screen_on()
+        || crate::config::is_power_save_mode()
+        || crate::config::get_battery_qos_level() >= 1
+    {
         return;
     }
     let gen_now = crate::generation_guard::current_network();
@@ -1821,7 +1859,7 @@ async fn run_calibration_pipeline(
     let (eval_qos, effective_slope, qos_reason, thermal_trace_detail) =
         evaluate_timed_thermal_qos(start_power_telem, end_power_telem, cal_started_at.elapsed().as_secs());
 
-    let (mut sock_recv, mut sock_send, mut sock_ceil) = if measured_goodput_kbps >= 15_000 {
+    let (sock_recv, sock_send, sock_ceil) = if measured_goodput_kbps >= 15_000 {
         (512 * 1024, 512 * 1024, crate::config::HIGH_THROUGHPUT_MAX_SOCKET_BUFFER)
     } else if is_mobile_env || media_slow_or_failed {
         (256 * 1024, 256 * 1024, crate::config::DEFAULT_MAX_SOCKET_BUFFER)
@@ -1835,26 +1873,10 @@ async fn run_calibration_pipeline(
     } else {
         0
     };
-    let mut chosen_pool_size = if is_mobile_env { 2 } else if measured_goodput_kbps >= 15_000 { 4 } else { 3 };
+    let chosen_pool_size = if is_mobile_env { 2 } else if measured_goodput_kbps >= 15_000 { 4 } else { 3 };
     let chosen_zombie_max_age = if enable_cellular { 22 } else { 45 };
-    let mut chosen_keep_alive = if enable_cellular { 30 } else { 60 };
-    if eval_qos >= 2 {
-        chosen_pool_size = 1;
-        chosen_keep_alive = chosen_keep_alive.max(90);
-        sock_ceil = sock_ceil.min(128 * 1024);
-        if sock_recv > 0 {
-            sock_recv = sock_recv.min(128 * 1024);
-            sock_send = sock_send.min(128 * 1024);
-        }
-    } else if eval_qos == 1 {
-        chosen_pool_size = chosen_pool_size.min(2);
-        chosen_keep_alive = chosen_keep_alive.max(60);
-        sock_ceil = sock_ceil.min(256 * 1024);
-        if sock_recv > 0 {
-            sock_recv = sock_recv.min(256 * 1024);
-            sock_send = sock_send.min(256 * 1024);
-        }
-    }
+    // Keep cellular active keep-alive at 45s (aligned with HeartbeatPolicy); QoS scaling happens dynamically at runtime.
+    let chosen_keep_alive = if enable_cellular { 45 } else { 60 };
     let chosen_socks5_opt = !media_slow_or_failed && !detected_16kb;
 
     let mut pins = Vec::new();
@@ -2539,5 +2561,114 @@ mod tests {
         let charging_end = DevicePowerTelemetry { is_charging: true, ..drain_end };
         let (q_chg, _, _, _) = evaluate_timed_thermal_qos(cool, charging_end, 15);
         assert_eq!(q_chg, 0);
+    }
+
+    #[test]
+    fn cache_and_apply_do_not_stick_ephemeral_thermal_qos() {
+        let _lock = AUTOPILOT_TEST_LOCK.lock();
+        let _zombie_age_guard = crate::config::ZombiePoolMaxAgeTestGuard::set(0);
+        let prev_profile = crate::network_profile::get_profile();
+        let _mobile_guard = crate::config::MobileNetworkTestGuard::set(prev_profile.cellular);
+        let prev_qos = crate::config::get_battery_qos_level();
+        let prev_host_qos = crate::config::BATTERY_QOS_LEVEL.load(Ordering::Relaxed);
+        let prev_pool_size =
+            crate::config::MTPROTO_STANDBY_PER_ACTIVE_SLOT_REQUESTED.load(Ordering::Relaxed);
+        crate::config::reset_runtime_thermal_state();
+        crate::config::set_battery_qos_level(0);
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mirrly_ap_qos_strip_{}",
+            now_epoch_ms()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let prev_dir = {
+            let mut cfg = CFPROXY.write();
+            let p = cfg.cache_dir.clone();
+            cfg.cache_dir = tmp_dir.to_string_lossy().to_string();
+            p
+        };
+        CACHE_LOADED.store(false, Ordering::Release);
+        reset_calibration_cache();
+
+        let prof = CalibratedProfile {
+            network_key: "lte-thermal-check".to_string(),
+            local_mode: "socks5".to_string(),
+            qos_level: 2,
+            device_temp_tenths_c: 428,
+            current_draw_ma: 1620,
+            heat_rate_tenths_per_min: 28,
+            adaptive_qos_trigger_reason: "thermal_severe".to_string(),
+            websocket_keep_alive_seconds: 45,
+            updated_at_ms: now_epoch_ms(),
+            ..CalibratedProfile::default()
+        };
+
+        apply_calibrated_profile(&prof);
+        assert_eq!(crate::config::BATTERY_QOS_LEVEL.load(Ordering::Relaxed), 0);
+        assert_eq!(crate::config::get_battery_qos_level(), 0);
+        assert_eq!(
+            crate::network_profile::get_profile().websocket_keep_alive_seconds,
+            45
+        );
+
+        save_cached_profile(prof);
+        CACHE_LOADED.store(false, Ordering::Release);
+        CACHE_STORE.write().entries.clear();
+        let reloaded = lookup_cached_profile("lte-thermal-check", "socks5").expect("cache hit");
+        assert_eq!(reloaded.qos_level, 0);
+        assert_eq!(reloaded.device_temp_tenths_c, 0);
+        assert_eq!(reloaded.adaptive_qos_trigger_reason, "thermal_ok");
+
+        reset_calibration_cache();
+        CFPROXY.write().cache_dir = prev_dir;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        crate::config::MTPROTO_STANDBY_PER_ACTIVE_SLOT_REQUESTED
+            .store(prev_pool_size, Ordering::Relaxed);
+        crate::network_profile::apply_profile(prev_profile);
+        crate::config::set_battery_qos_level(prev_host_qos);
+        assert_eq!(crate::config::get_battery_qos_level(), prev_qos);
+    }
+
+    #[test]
+    fn runtime_stall_16kb_hardens_dpi_and_disables_optimistic_socks5() {
+        let _lock = AUTOPILOT_TEST_LOCK.lock();
+        let prev_enabled = is_auto_pilot_enabled();
+        let prev_split = crate::ws::is_tls_client_hello_split_enabled();
+        let prev_split_all = crate::config::is_tls_split_all_domains_enabled();
+        let prev_frag = crate::config::is_tls_record_fragment_enabled();
+        let prev_pad = crate::ws::is_tls_record_padding_enabled();
+        let prev_opt = crate::config::SOCKS5_OPTIMISTIC_RESPONSE.load(Ordering::Relaxed);
+        let prev_active = ACTIVE_RUN.lock().status.applied_profile.clone();
+
+        set_auto_pilot_enabled(true);
+        crate::ws::set_tls_client_hello_split_enabled(false);
+        crate::config::set_tls_split_all_domains_enabled(false);
+        crate::config::set_tls_record_fragment_enabled(false);
+        crate::ws::set_tls_record_padding_enabled(false);
+        crate::config::SOCKS5_OPTIMISTIC_RESPONSE.store(true, Ordering::Relaxed);
+        ACTIVE_RUN.lock().status.applied_profile = Some(CalibratedProfile::default());
+        STALL_16KB_TRACKER.lock().consecutive_drops = 0;
+
+        record_runtime_stall(16 * 1024);
+        assert!(crate::config::SOCKS5_OPTIMISTIC_RESPONSE.load(Ordering::Relaxed));
+
+        record_runtime_stall(16 * 1024);
+        assert!(crate::ws::is_tls_client_hello_split_enabled());
+        assert!(crate::config::is_tls_split_all_domains_enabled());
+        assert!(crate::config::is_tls_record_fragment_enabled());
+        assert!(crate::ws::is_tls_record_padding_enabled());
+        assert!(!crate::config::SOCKS5_OPTIMISTIC_RESPONSE.load(Ordering::Relaxed));
+
+        let (_, diag, tspu) = get_live_diagnosis_snapshot();
+        assert_eq!(diag, "TSPU_CDN_THROTTLED");
+        assert!(tspu);
+
+        ACTIVE_RUN.lock().status.applied_profile = prev_active;
+        crate::ws::set_tls_client_hello_split_enabled(prev_split);
+        crate::config::set_tls_split_all_domains_enabled(prev_split_all);
+        crate::config::set_tls_record_fragment_enabled(prev_frag);
+        crate::ws::set_tls_record_padding_enabled(prev_pad);
+        crate::config::SOCKS5_OPTIMISTIC_RESPONSE.store(prev_opt, Ordering::Relaxed);
+        set_auto_pilot_enabled(prev_enabled);
     }
 }

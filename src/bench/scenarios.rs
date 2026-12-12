@@ -1,6 +1,7 @@
 use crate::balancer::Balancer;
 use crate::bench::metrics::{
-    logical_cpu_cores, process_rss_bytes, EngineCpuTracker, LatencyRecorder, PhaseCpuWindow,
+    adaptive_sample_interval, logical_cpu_cores, process_rss_bytes, EngineCpuTracker,
+    LatencyRecorder, PhaseCpuWindow,
 };
 use crate::bench::mock_upstream::{
     bench_dial_upstream_ws, build_faketls_client_hello, build_obfuscated2_client_handshake,
@@ -233,14 +234,14 @@ pub struct IsolatedPipelineSpec {
     pub is_media: bool,
 }
 
-struct IsolatedPool {
+pub(crate) struct IsolatedPool {
     q: Mutex<VecDeque<Arc<RawWebSocket>>>,
-    hits: AtomicU64,
-    misses: AtomicU64,
+    pub(crate) hits: AtomicU64,
+    pub(crate) misses: AtomicU64,
 }
 
 impl IsolatedPool {
-    fn new() -> Arc<Self> {
+    pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             q: Mutex::new(VecDeque::with_capacity(16)),
             hits: AtomicU64::new(0),
@@ -248,7 +249,7 @@ impl IsolatedPool {
         })
     }
 
-    fn try_pop(&self) -> Option<Arc<RawWebSocket>> {
+    pub(crate) fn try_pop(&self) -> Option<Arc<RawWebSocket>> {
         let mut guard = self.q.lock();
         while let Some(ws) = guard.pop_front() {
             if !ws.is_closed() {
@@ -260,14 +261,35 @@ impl IsolatedPool {
         None
     }
 
-    fn push(&self, ws: Arc<RawWebSocket>) {
+    pub(crate) fn try_pop_live(&self) -> (Option<Arc<RawWebSocket>>, u64) {
+        let mut guard = self.q.lock();
+        let mut zombies_evicted = 0u64;
+        while let Some(ws) = guard.pop_front() {
+            if ws.is_idle_alive() {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                return (Some(ws), zombies_evicted);
+            }
+            zombies_evicted += 1;
+            tokio::spawn(async move {
+                let _ = ws.close().await;
+            });
+        }
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        (None, zombies_evicted)
+    }
+
+    pub(crate) fn push(&self, ws: Arc<RawWebSocket>) {
         if !ws.is_closed() {
             self.q.lock().push_back(ws);
         }
     }
+
+    pub(crate) fn len(&self) -> usize {
+        self.q.lock().len()
+    }
 }
 
-async fn prewarm_pool(
+pub(crate) async fn prewarm_pool(
     pool: &IsolatedPool,
     target_count: usize,
     upstream_addr: SocketAddr,
@@ -290,7 +312,7 @@ async fn prewarm_pool(
     }
 }
 
-fn spawn_isolated_proxy_listener(
+pub(crate) fn spawn_isolated_proxy_listener(
     eng_rt: &tokio::runtime::Handle,
     upstream_addr: SocketAddr,
     tls_mat: Option<Arc<IsolatedTlsMaterial>>,
@@ -667,7 +689,7 @@ async fn handle_isolated_mtproto_conn(
     .await;
 }
 
-async fn connect_bench_client(
+pub(crate) async fn connect_bench_client(
     proxy_addr: SocketAddr,
     spec: IsolatedPipelineSpec,
 ) -> Result<(TcpStream, crate::crypto::TrackedStream, crate::crypto::TrackedStream), String> {
@@ -729,12 +751,12 @@ async fn connect_bench_client(
 }
 
 #[inline]
-fn current_rss_mb() -> f64 {
+pub(crate) fn current_rss_mb() -> f64 {
     process_rss_bytes() as f64 / (1024.0 * 1024.0)
 }
 
 #[inline]
-fn finalize_scenario(mut res: ScenarioResult, rss_start_mb: f64, leaked: u64) -> ScenarioResult {
+pub(crate) fn finalize_scenario(mut res: ScenarioResult, rss_start_mb: f64, leaked: u64) -> ScenarioResult {
     let wall_secs = (res.duration_ms.max(1) as f64) / 1000.0;
     res.rss_delta_mb = (res.rss_mb - rss_start_mb).max(0.0);
     res.active_tasks_leaked = leaked;
@@ -924,7 +946,7 @@ pub fn run_chat_burst_scenario(
     }
 
     let mut timeseries = Vec::new();
-    let sample_step = Duration::from_millis(250);
+    let sample_step = adaptive_sample_interval(duration);
     let mut prev_rx = 0u64;
     let mut prev_cpu_ns = cpu_tracker.snapshot().0;
     let mut prev_t = Instant::now();
@@ -1198,6 +1220,7 @@ pub fn run_media_flood_scenario(
     }
 
     let mut timeseries = Vec::new();
+    let sample_step = adaptive_sample_interval(min_duration.unwrap_or(Duration::from_secs(12)));
     let mut prev_rx = 0u64;
     let mut prev_cpu_ns = cpu_tracker.snapshot().0;
     let mut prev_t = Instant::now();
@@ -1210,7 +1233,7 @@ pub fn run_media_flood_scenario(
         && Instant::now() < max_wait
         && !cancel_global.is_cancelled()
     {
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(sample_step);
         let dt = prev_t.elapsed().as_secs_f64().max(1e-6);
         let now_rx = rx_bytes.load(Ordering::Relaxed);
         let d_rx = now_rx.saturating_sub(prev_rx);
@@ -1633,7 +1656,7 @@ pub fn run_live_probes(io_rt: &tokio::runtime::Runtime, cfg: &BenchConfig) -> Ve
 }
 
 /// Helper: single echo round-trip on an already dialed proxy connection.
-async fn send_receive_echo_once(
+pub(crate) async fn send_receive_echo_once(
     tcp: &mut TcpStream,
     enc: &mut crate::crypto::TrackedStream,
     dec: &mut crate::crypto::TrackedStream,
@@ -2165,12 +2188,13 @@ pub fn run_dirty_cellular_scenario(
     }
 
     let mut timeseries = Vec::new();
+    let sample_step = adaptive_sample_interval(duration);
     let mut prev_rx = 0u64;
     let mut prev_cpu_ns = cpu_tracker.snapshot().0;
     let mut prev_t = Instant::now();
     let end_at = Instant::now() + duration;
     while Instant::now() < end_at && !cancel_global.is_cancelled() {
-        std::thread::sleep(Duration::from_millis(250).min(end_at.saturating_duration_since(Instant::now())));
+        std::thread::sleep(sample_step.min(end_at.saturating_duration_since(Instant::now())));
         let dt = prev_t.elapsed().as_secs_f64().max(1e-6);
         let now_rx = rx_bytes.load(Ordering::Relaxed);
         let d_rx = now_rx.saturating_sub(prev_rx);
@@ -2466,12 +2490,13 @@ pub fn run_mixed_stampede_scenario(
     }
 
     let mut timeseries = Vec::new();
+    let sample_step = adaptive_sample_interval(duration);
     let mut prev_rx = 0u64;
     let mut prev_cpu_ns = cpu_tracker.snapshot().0;
     let mut prev_t = Instant::now();
     let end_at = Instant::now() + duration;
     while Instant::now() < end_at && !cancel_global.is_cancelled() {
-        std::thread::sleep(Duration::from_millis(250).min(end_at.saturating_duration_since(Instant::now())));
+        std::thread::sleep(sample_step.min(end_at.saturating_duration_since(Instant::now())));
         let dt = prev_t.elapsed().as_secs_f64().max(1e-6);
         let now_rx = rx_bytes.load(Ordering::Relaxed);
         let d_rx = now_rx.saturating_sub(prev_rx);
@@ -2794,11 +2819,12 @@ pub fn run_offline_battery_scenario(
     });
 
     let mut timeseries = Vec::new();
+    let sample_step = adaptive_sample_interval(duration);
     let mut prev_cpu_ns = cpu_tracker.snapshot().0;
     let mut prev_t = Instant::now();
     let end_at = Instant::now() + duration;
     while Instant::now() < end_at && !cancel_global.is_cancelled() {
-        std::thread::sleep(Duration::from_millis(500).min(end_at.saturating_duration_since(Instant::now())));
+        std::thread::sleep(sample_step.min(end_at.saturating_duration_since(Instant::now())));
         let dt = prev_t.elapsed().as_secs_f64().max(1e-6);
         let (now_cpu_ns, _) = cpu_tracker.snapshot();
         let d_cpu_ns = now_cpu_ns.saturating_sub(prev_cpu_ns);

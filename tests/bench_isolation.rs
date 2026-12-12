@@ -61,4 +61,24 @@ fn isolated_benchmark_never_mutates_global_stats() {
         0,
         "global STATS.bytes_down mutated"
     );
+
+    let es_cfg = BenchConfig {
+        mode: "energy_survival".to_string(),
+        duration_secs: Some(2),
+        concurrency: Some(2),
+        worker_threads: Some(2),
+        inject_rtt_ms: 1,
+        include_micro: false,
+        include_live_probe: false,
+        live_probe_domain: None,
+        device_label: Some("isolation-energy-test".to_string()),
+        device_offline_confirmed: false,
+    };
+    let es_report = run_blocking(es_cfg, CancellationToken::new(), None).expect("isolated energy_survival");
+    assert!(es_report.energy_survival.is_some());
+    assert_eq!(STATS.connections_total.load(Ordering::Relaxed), 0);
+    assert_eq!(STATS.socks5_connections_total.load(Ordering::Relaxed), 0);
+    assert_eq!(STATS.mtproto_connections_total.load(Ordering::Relaxed), 0);
+    assert_eq!(STATS.bytes_up.load(Ordering::Relaxed), 0);
+    assert_eq!(STATS.bytes_down.load(Ordering::Relaxed), 0);
 }

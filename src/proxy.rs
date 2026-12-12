@@ -170,6 +170,16 @@ impl WsPool {
         }
     }
 
+    #[inline]
+    pub fn current_generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn notify_housekeeper(&self) {
+        self.pool_notify.notify_waiters();
+    }
+
     pub fn record_demand(&self, dc: i32, is_media: bool) {
         let slot = DcSlot {
             dc,
@@ -212,22 +222,24 @@ impl WsPool {
     }
 
     pub fn target_size(&self, slot: DcSlot) -> usize {
+        if !crate::config::is_screen_on() || crate::network_profile::is_network_offline() {
+            return 0;
+        }
         let qos = crate::config::get_battery_qos_level();
+        if qos >= 2 {
+            return 0;
+        }
+        if qos == 1 {
+            return usize::from(self.is_slot_demanded(slot));
+        }
         let is_mobile = MOBILE_NETWORK.load(Ordering::Relaxed);
         let is_dc2_chat = slot.dc == 2 && slot.is_media == 0;
         let is_dc2_media = slot.dc == 2 && slot.is_media == 1;
-        if qos >= 2 {
-            // Severe thermal/battery QoS: eliminate background warm sockets for undemanded/media slots
-            if self.is_slot_demanded(slot) || is_dc2_chat {
-                1
-            } else {
-                0
-            }
-        } else if is_mobile {
+        if is_mobile {
             // Cellular profile:
             // DC2 chat has baseline target 1 for 0 ms pre-warm before first Telegram request.
             // DC2 media also gets 1 standby socket to eliminate cold dials when sending photos/voice/stickers.
-            if self.is_slot_demanded(slot) || (qos == 0 && (is_dc2_chat || is_dc2_media)) || (qos == 1 && is_dc2_chat) {
+            if self.is_slot_demanded(slot) || is_dc2_chat || is_dc2_media {
                 1
             } else {
                 0
@@ -435,7 +447,10 @@ impl WsPool {
             }
         }
 
-        if self.generation.load(Ordering::SeqCst) != gen || cancel.is_cancelled() {
+        if !crate::config::is_screen_on()
+            || self.generation.load(Ordering::SeqCst) != gen
+            || cancel.is_cancelled()
+        {
             state.dec_in_flight(needed);
             return;
         }
@@ -689,6 +704,9 @@ impl WsPool {
         gen: u64,
         cancel: CancellationToken,
     ) {
+        if !crate::config::is_screen_on() {
+            return;
+        }
         let target = self.target_size(slot);
         let needed = {
             let current = state.ready_count();
@@ -715,6 +733,10 @@ impl WsPool {
             let mut interval = tokio::time::interval(WS_POOL_HOUSEKEEP_INTERVAL);
             interval.tick().await;
             loop {
+                let pwr_notified = crate::config::POWER_STATE_NOTIFY.notified();
+                tokio::pin!(pwr_notified);
+                pwr_notified.as_mut().enable();
+
                 if let Some(pool_strong) = pool.upgrade() {
                     let notified = notify.notified();
                     tokio::pin!(notified);
@@ -731,6 +753,64 @@ impl WsPool {
                             }
                         }
                     }
+
+                    if pool_strong.has_ready_sockets() {
+                        let power_save = crate::config::is_power_save_mode();
+                        let qos = crate::config::get_battery_qos_level();
+                        let screen_off = !crate::config::is_screen_on();
+                        if power_save || qos >= 2 {
+                            pool_strong.drain_standby_sockets();
+                            crate::cf_h2::evict_idle_lanes();
+                            continue;
+                        }
+                        if screen_off {
+                            drop(pool_strong);
+                            // Debounce brief screen blinks (12s) before draining warm sockets.
+                            let wake_notified = crate::config::SCREEN_WAKE_NOTIFY.notified();
+                            tokio::pin!(wake_notified);
+                            wake_notified.as_mut().enable();
+                            let sleep_debounce = tokio::time::sleep(Duration::from_secs(12));
+                            tokio::pin!(sleep_debounce);
+                            loop {
+                                tokio::select! {
+                                    _ = cancel.cancelled() => return,
+                                    _ = &mut wake_notified => break,
+                                    _ = &mut pwr_notified => {
+                                        if crate::config::is_screen_on()
+                                            && !crate::config::is_power_save_mode()
+                                            && crate::config::get_battery_qos_level() < 2
+                                        {
+                                            break;
+                                        }
+                                        if crate::config::is_power_save_mode()
+                                            || crate::config::get_battery_qos_level() >= 2
+                                        {
+                                            if let Some(ps) = pool.upgrade() {
+                                                ps.drain_standby_sockets();
+                                            }
+                                            crate::cf_h2::evict_idle_lanes();
+                                            break;
+                                        }
+                                        pwr_notified.set(crate::config::POWER_STATE_NOTIFY.notified());
+                                        pwr_notified.as_mut().enable();
+                                    }
+                                    _ = &mut sleep_debounce => {
+                                        if !crate::config::is_screen_on()
+                                            || crate::config::is_power_save_mode()
+                                            || crate::config::get_battery_qos_level() >= 2
+                                        {
+                                            if let Some(ps) = pool.upgrade() {
+                                                ps.drain_standby_sockets();
+                                            }
+                                            crate::cf_h2::evict_idle_lanes();
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                    }
                     drop(pool_strong);
                 } else {
                     return;
@@ -738,6 +818,7 @@ impl WsPool {
 
                 tokio::select! {
                     _ = cancel.cancelled() => return,
+                    _ = &mut pwr_notified => {}
                     _ = interval.tick() => {
                         if let Some(pool_strong) = pool.upgrade() {
                             pool_strong.clean_idle_sockets().await;
@@ -754,6 +835,39 @@ impl WsPool {
         let map = self.slots.read();
         map.values()
             .all(|s| s.ready_count() == 0 && s.in_flight_count() == 0)
+    }
+
+    fn has_ready_sockets(&self) -> bool {
+        let map = self.slots.read();
+        map.values().any(|s| s.ready_count() > 0)
+    }
+
+    /// Cancels background warm refills and closes idle standby sockets while preserving
+    /// generation counters and active client bridges.
+    pub fn drain_standby_sockets(&self) {
+        let old_token = {
+            let mut lock = self.cancel_refill.write();
+            let old = lock.clone();
+            *lock = self.cancel_token.child_token();
+            old
+        };
+        old_token.cancel();
+
+        let slot_states: Vec<Arc<SlotState>> = {
+            let map = self.slots.read();
+            map.values().cloned().collect()
+        };
+        for state in slot_states {
+            let drained: Vec<Arc<RawWebSocket>> = {
+                let mut q = state.queue.lock();
+                q.drain(..).map(|entry| entry.ws).collect()
+            };
+            for ws in drained {
+                tokio::spawn(async move {
+                    let _ = ws.close().await;
+                });
+            }
+        }
     }
 
     async fn clean_idle_sockets(&self) {
@@ -784,6 +898,7 @@ impl WsPool {
                 });
             }
         }
+        crate::cf_h2::evict_idle_lanes();
     }
 
     pub async fn warmup(self: &Arc<Self>, dc_opt_map: &HashMap<i32, String>) {
@@ -794,7 +909,10 @@ impl WsPool {
     /// Never alters generation of existing flows, never drops active bridges,
     /// and pre-warms 1–2 standby sockets for DC2 / demanded slots if dial budget allows.
     pub async fn prewarm(self: &Arc<Self>, _dc_opt_map: &HashMap<i32, String>) {
-        if !crate::config::is_screen_on() || crate::cfproxy::is_uplink_temporarily_blocked() {
+        if !crate::config::is_screen_on()
+            || crate::config::get_battery_qos_level() >= 2
+            || crate::cfproxy::is_uplink_temporarily_blocked()
+        {
             return;
         }
         let (enabled, has_user_worker, domains_empty, user_domain) = {
@@ -1020,6 +1138,11 @@ pub async fn bridge_ws_isolated(
         }
 
         let mut buf = vec![0u8; WS_BRIDGE_CHUNK_SIZE];
+        let mut faketls_read_buf = if is_faketls {
+            Vec::with_capacity(16 * 1024)
+        } else {
+            Vec::new()
+        };
         let mut split_scratch = Vec::with_capacity(4096);
         let mut split_ranges: Vec<(bool, usize, usize)> = Vec::with_capacity(16);
         let mut waiter_up = activity_up.waiter();
@@ -1032,47 +1155,66 @@ pub async fn bridge_ws_isolated(
                     Ok(Ok(n)) => n,
                 };
                 activity_up.touch();
-                stats.bytes_up.fetch_add(n as i64, Ordering::Relaxed);
-                stats.mtproto_bytes_up.fetch_add(n as i64, Ordering::Relaxed);
-                clt_dec.xor(&mut buf[..n]);
-                tg_enc.xor(&mut buf[..n]);
-                if !matches!(crate::bridge::bounded_io(ws_up.send(&buf[..n]), &cancel_up, BRIDGE_WRITE_TIMEOUT).await, Ok(Ok(()))) {
+                let mut filled = n;
+                while filled < buf.len() {
+                    match conn_read.try_read(&mut buf[filled..]) {
+                        Ok(0) => break,
+                        Ok(more) => filled += more,
+                        Err(_) => break,
+                    }
+                }
+                stats.bytes_up.fetch_add(filled as i64, Ordering::Relaxed);
+                stats.mtproto_bytes_up.fetch_add(filled as i64, Ordering::Relaxed);
+                clt_dec.xor(&mut buf[..filled]);
+                tg_enc.xor(&mut buf[..filled]);
+                if !matches!(crate::bridge::bounded_io(ws_up.send(&buf[..filled]), &cancel_up, BRIDGE_WRITE_TIMEOUT).await, Ok(Ok(()))) {
                     break;
                 }
                 continue;
             }
 
             if is_faketls {
-                let read_res = waiter_up.wait(crate::faketls::read_tls_app_data(&mut conn_read), &cancel_up).await;
-                let mut chunk_data = match read_res {
-                    Ok(Ok(d)) if !d.is_empty() => d,
-                    Ok(Ok(_)) => { clean_eof = true; break; },
+                let read_res = waiter_up
+                    .wait(
+                        crate::faketls::read_tls_app_data_into(&mut conn_read, &mut faketls_read_buf),
+                        &cancel_up,
+                    )
+                    .await;
+                match read_res {
+                    Ok(Ok(true)) if !faketls_read_buf.is_empty() => {}
+                    Ok(Ok(_)) => {
+                        clean_eof = true;
+                        break;
+                    }
                     _ => break,
-                };
+                }
                 activity_up.touch();
-                let n = chunk_data.len();
+                let n = faketls_read_buf.len();
                 stats.bytes_up.fetch_add(n as i64, Ordering::Relaxed);
                 stats.mtproto_bytes_up.fetch_add(n as i64, Ordering::Relaxed);
                 if is_worker {
                     // WsFraming::Tunnel: Cloudflare Worker is a streaming TCP tunnel, not an MTProto packet parser.
-                    clt_dec.xor(&mut chunk_data);
-                    tg_enc.xor(&mut chunk_data);
-                    if !matches!(crate::bridge::bounded_io(ws_up.send_chunked(&chunk_data, WS_BRIDGE_CHUNK_SIZE), &cancel_up, BRIDGE_WRITE_TIMEOUT).await, Ok(Ok(()))) {
+                    clt_dec.xor(&mut faketls_read_buf);
+                    tg_enc.xor(&mut faketls_read_buf);
+                    if !matches!(crate::bridge::bounded_io(ws_up.send_chunked(&faketls_read_buf, WS_BRIDGE_CHUNK_SIZE), &cancel_up, BRIDGE_WRITE_TIMEOUT).await, Ok(Ok(()))) {
                         break;
                     }
                 } else {
                     splitter.process_in_place_into(
-                        &mut chunk_data,
+                        &mut faketls_read_buf,
                         &mut clt_dec,
                         &mut tg_enc,
                         &mut split_scratch,
                         &mut split_ranges,
                     );
                     if !split_ranges.is_empty()
-                        && !matches!(crate::bridge::bounded_io(ws_up.send_ranges(&chunk_data, &split_scratch, &split_ranges), &cancel_up, BRIDGE_WRITE_TIMEOUT).await, Ok(Ok(())))
+                        && !matches!(crate::bridge::bounded_io(ws_up.send_ranges(&faketls_read_buf, &split_scratch, &split_ranges), &cancel_up, BRIDGE_WRITE_TIMEOUT).await, Ok(Ok(())))
                     {
                         break;
                     }
+                }
+                if faketls_read_buf.capacity() > 512 * 1024 {
+                    faketls_read_buf = Vec::with_capacity(16 * 1024);
                 }
             } else {
                 let read_res = waiter_up.wait(conn_read.read(&mut buf), &cancel_up).await;
@@ -1082,17 +1224,25 @@ pub async fn bridge_ws_isolated(
                     Ok(Ok(n)) => n,
                 };
                 activity_up.touch();
-                stats.bytes_up.fetch_add(n as i64, Ordering::Relaxed);
-                stats.mtproto_bytes_up.fetch_add(n as i64, Ordering::Relaxed);
+                let mut filled = n;
+                while filled < buf.len() {
+                    match conn_read.try_read(&mut buf[filled..]) {
+                        Ok(0) => break,
+                        Ok(more) => filled += more,
+                        Err(_) => break,
+                    }
+                }
+                stats.bytes_up.fetch_add(filled as i64, Ordering::Relaxed);
+                stats.mtproto_bytes_up.fetch_add(filled as i64, Ordering::Relaxed);
                 splitter.process_in_place_into(
-                    &mut buf[..n],
+                    &mut buf[..filled],
                     &mut clt_dec,
                     &mut tg_enc,
                     &mut split_scratch,
                     &mut split_ranges,
                 );
                 if !split_ranges.is_empty()
-                    && !matches!(crate::bridge::bounded_io(ws_up.send_ranges(&buf[..n], &split_scratch, &split_ranges), &cancel_up, BRIDGE_WRITE_TIMEOUT).await, Ok(Ok(())))
+                    && !matches!(crate::bridge::bounded_io(ws_up.send_ranges(&buf[..filled], &split_scratch, &split_ranges), &cancel_up, BRIDGE_WRITE_TIMEOUT).await, Ok(Ok(())))
                 {
                     break;
                 }
@@ -1126,12 +1276,18 @@ pub async fn bridge_ws_isolated(
         let cur_gen = crate::network_profile::current_generation();
         let mut waiter_down = activity.waiter();
         let mut data = Vec::with_capacity(64 * 1024);
+        let mut faketls_write_buf = if is_faketls {
+            Vec::with_capacity(16 * 1024)
+        } else {
+            Vec::new()
+        };
         loop {
             let recv_res = waiter_down.wait(ws_down.recv_into(&mut data), &cancel_down).await;
             match recv_res {
                 Ok(Ok(())) => {}
                 _ => break,
             }
+            while data.len() < 128 * 1024 && ws_down.try_recv_buffered_append(&mut data) {}
             activity.touch();
             let n = data.len();
             bytes_before_stall = bytes_before_stall.saturating_add(n as u64);
@@ -1154,14 +1310,23 @@ pub async fn bridge_ws_isolated(
             clt_enc.xor(&mut data);
 
             if is_faketls {
-                if !matches!(crate::bridge::bounded_io(
-                    crate::faketls::write_tls_app_data(&mut conn_write, &data),
-                    &cancel_down, BRIDGE_WRITE_TIMEOUT).await, Ok(Ok(())))
+                crate::faketls::pack_tls_app_data_into(&data, &mut faketls_write_buf);
+                if crate::socks5::bounded_write_tcp_half(
+                    &mut conn_write,
+                    &faketls_write_buf,
+                    &cancel_down,
+                    BRIDGE_WRITE_TIMEOUT,
+                )
+                .await
+                .is_err()
                 {
                     break;
                 }
+                if faketls_write_buf.capacity() > 512 * 1024 {
+                    faketls_write_buf = Vec::with_capacity(16 * 1024);
+                }
             } else {
-                if crate::socks5::bounded_write(&mut conn_write, &data, &cancel_down, BRIDGE_WRITE_TIMEOUT).await.is_err() {
+                if crate::socks5::bounded_write_tcp_half(&mut conn_write, &data, &cancel_down, BRIDGE_WRITE_TIMEOUT).await.is_err() {
                     break;
                 }
             }
@@ -1376,7 +1541,13 @@ pub(crate) async fn cfproxy_acquire_raw_ws_race_with_status(
     let effective_dc = DC_OVERRIDES.get(&dc).copied().unwrap_or(dc);
 
     let is_mobile = MOBILE_NETWORK.load(Ordering::Relaxed);
-    let max_race_targets = if is_mobile { 3 } else { 4 };
+    let qos = crate::config::get_battery_qos_level();
+    let max_race_targets = match qos {
+        2 => 1,
+        1 => 2,
+        _ if is_mobile => 3,
+        _ => 4,
+    };
 
     // Parallel Anycast CDN targets (kws{effective_dc}.{domain}/apiws)
     let mut candidate_targets: Vec<(String, String)> = Vec::new();
@@ -1445,8 +1616,12 @@ pub(crate) async fn cfproxy_acquire_raw_ws_race_with_status(
     let has_sticky_winner = crate::cfproxy::get_cached_winner(&candidate_targets[0].0).is_some()
         || crate::balancer::BALANCER
             .read()
-            .get_active_domain_for_dc(effective_dc, is_media)
-            .is_some();
+            .is_active_domain_healthy(effective_dc, is_media, &candidate_targets[0].0);
+    let sticky_head_start = if qos >= 1 {
+        Duration::from_millis(450)
+    } else {
+        Duration::from_millis(250)
+    };
     ldebug!(
         "[{}] Happy Eyeballs Race: {} targets for DC{}{} (sticky_first={})",
         scope,
@@ -1477,7 +1652,7 @@ pub(crate) async fn cfproxy_acquire_raw_ws_race_with_status(
         let delay = if i == 0 {
             Duration::ZERO
         } else if has_sticky_winner {
-            Duration::from_millis(200) + stagger_step * ((i - 1) as u32)
+            sticky_head_start + stagger_step * ((i - 1) as u32)
         } else {
             stagger_step * (i as u32)
         };
@@ -2201,11 +2376,11 @@ mod tests {
         let accept_fut = listener.accept();
         let (client, server_res) = tokio::join!(connect_fut, accept_fut);
         let client = client.unwrap();
-        let (server, _) = server_res.unwrap();
-        drop(server);
+        let (_server, _) = server_res.unwrap();
 
         let raw_ws = Arc::new(RawWebSocket::from_plain_stream_for_heartbeat_test(client));
         let now = 1000i64;
+        let _zombie_age_guard = crate::config::ZombiePoolMaxAgeTestGuard::set(0);
 
         let max_age = WS_POOL_REUSE_MAX_AGE as i64;
         let entry_fresh = PoolEntry {
@@ -2251,8 +2426,7 @@ mod tests {
         let accept_fut = listener.accept();
         let (client, server_res) = tokio::join!(connect_fut, accept_fut);
         let client = client.unwrap();
-        let (server, _) = server_res.unwrap();
-        drop(server);
+        let (_server, _) = server_res.unwrap();
 
         let raw_ws = Arc::new(RawWebSocket::from_plain_stream_for_heartbeat_test(client));
         let state = SlotState::new();
@@ -2298,5 +2472,34 @@ mod tests {
         let drained = s1.drain_all();
         assert_eq!(drained.len(), 0);
         assert_eq!(s1.in_flight_count(), 0);
+    }
+
+    #[test]
+    fn test_balancer_sticky_health_checks_specific_rotated_domain() {
+        let gen = crate::network_profile::current_generation();
+        {
+            let mut bal = crate::balancer::BALANCER.write();
+            bal.record_useful_success(gen, 2, true, "domain-a.example.com");
+        }
+        assert!(
+            crate::balancer::BALANCER
+                .read()
+                .is_active_domain_healthy(2, true, "kws2.domain-a.example.com")
+        );
+        // Rotated sibling domain from 4-domain Flowseal stripe must NOT inherit warm sticky flag.
+        assert!(
+            !crate::balancer::BALANCER
+                .read()
+                .is_active_domain_healthy(2, true, "kws2.domain-b.example.com")
+        );
+        {
+            let mut bal = crate::balancer::BALANCER.write();
+            bal.record_failure(gen, 2, true, "domain-a.example.com");
+        }
+        assert!(
+            !crate::balancer::BALANCER
+                .read()
+                .is_active_domain_healthy(2, true, "kws2.domain-a.example.com")
+        );
     }
 }

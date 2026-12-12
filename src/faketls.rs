@@ -281,13 +281,18 @@ pub async fn handle_fake_tls_handshake<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     Ok(())
 }
 
-/// Читает следующую запись TLS Application Data (0x17), пропуская промежуточные ChangeCipherSpec (0x14).
-pub async fn read_tls_app_data<R: AsyncReadExt + Unpin>(reader: &mut R) -> io::Result<Vec<u8>> {
+/// Читает следующую запись TLS Application Data (0x17) с переиспользованием буфера,
+/// пропуская промежуточные ChangeCipherSpec (0x14). Возвращает `Ok(false)` на EOF/Alert.
+pub async fn read_tls_app_data_into<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+) -> io::Result<bool> {
     loop {
         let mut hdr = [0u8; TLS_RECORD_HEADER_LEN];
         // EOF is graceful only at a record boundary, never halfway through a header.
         if reader.read(&mut hdr[..1]).await? == 0 {
-            return Ok(Vec::new());
+            out.clear();
+            return Ok(false);
         }
         reader.read_exact(&mut hdr[1..]).await?;
 
@@ -301,19 +306,49 @@ pub async fn read_tls_app_data<R: AsyncReadExt + Unpin>(reader: &mut R) -> io::R
             ));
         }
 
-        let mut payload = vec![0u8; record_len];
-        reader.read_exact(&mut payload).await?;
+        out.clear();
+        out.resize(record_len, 0);
+        reader.read_exact(out).await?;
 
         if content_type == CONTENT_TYPE_APPLICATION_DATA {
-            return Ok(payload);
+            return Ok(true);
         } else if content_type == CONTENT_TYPE_CHANGE_CIPHER_SPEC
             || content_type == CONTENT_TYPE_HANDSHAKE
         {
             // Пропускаем клиентский ChangeCipherSpec или Finished
             continue;
         } else if content_type == CONTENT_TYPE_ALERT {
-            return Ok(Vec::new());
+            out.clear();
+            return Ok(false);
         }
+    }
+}
+
+/// Читает следующую запись TLS Application Data (0x17), пропуская промежуточные ChangeCipherSpec (0x14).
+pub async fn read_tls_app_data<R: AsyncReadExt + Unpin>(reader: &mut R) -> io::Result<Vec<u8>> {
+    let mut payload = Vec::new();
+    let _ = read_tls_app_data_into(reader, &mut payload).await?;
+    Ok(payload)
+}
+
+/// Упаковывает данные в буфер в виде записей TLS Application Data (0x17 0x03 0x03).
+pub fn pack_tls_app_data_into(data: &[u8], out: &mut Vec<u8>) {
+    out.clear();
+    if data.is_empty() {
+        return;
+    }
+    let chunk_count = data.len().div_ceil(MAX_TLS_RECORD_PAYLOAD);
+    out.reserve(data.len() + chunk_count * 5);
+    for chunk in data.chunks(MAX_TLS_RECORD_PAYLOAD) {
+        let len = chunk.len() as u16;
+        out.extend_from_slice(&[
+            CONTENT_TYPE_APPLICATION_DATA,
+            0x03,
+            0x03,
+            (len >> 8) as u8,
+            (len & 0xff) as u8,
+        ]);
+        out.extend_from_slice(chunk);
     }
 }
 
@@ -325,19 +360,8 @@ pub async fn write_tls_app_data<W: AsyncWriteExt + Unpin>(
     if data.is_empty() {
         return Ok(());
     }
-    let chunk_count = data.len().div_ceil(MAX_TLS_RECORD_PAYLOAD);
-    let mut framed = Vec::with_capacity(data.len() + chunk_count * 5);
-    for chunk in data.chunks(MAX_TLS_RECORD_PAYLOAD) {
-        let len = chunk.len() as u16;
-        framed.extend_from_slice(&[
-            CONTENT_TYPE_APPLICATION_DATA,
-            0x03,
-            0x03,
-            (len >> 8) as u8,
-            (len & 0xff) as u8,
-        ]);
-        framed.extend_from_slice(chunk);
-    }
+    let mut framed = Vec::new();
+    pack_tls_app_data_into(data, &mut framed);
     writer.write_all(&framed).await?;
     writer.flush().await
 }

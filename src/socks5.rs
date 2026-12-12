@@ -1177,14 +1177,20 @@ pub fn get_warm_slot(key: Socks5WarmKey) -> Arc<Socks5Slot> {
 }
 
 pub fn target_warm_capacity(key: Socks5WarmKey) -> usize {
+    let qos = crate::config::get_battery_qos_level();
     if !crate::config::is_screen_on()
+        || qos >= 2
+        || crate::network_profile::is_network_offline()
         || !CFPROXY_ENABLED.load(Ordering::Relaxed)
         || crate::cfproxy::is_uplink_temporarily_blocked()
     {
         return 0;
     }
-    let is_mobile = MOBILE_NETWORK.load(Ordering::Relaxed);
     let active_traffic = has_recent_socks5_demand();
+    if qos == 1 {
+        return usize::from(active_traffic && key.dc == 2 && !key.is_media);
+    }
+    let is_mobile = MOBILE_NETWORK.load(Ordering::Relaxed);
     let prime_recent =
         SOCKS5_EVER_DEMANDED.load(Ordering::Relaxed) && socks5_demand_idle_for() < Duration::from_secs(60);
     match (key.dc, key.is_media) {
@@ -1206,6 +1212,8 @@ pub fn target_warm_capacity(key: Socks5WarmKey) -> usize {
 
 pub fn trigger_warm_socks5_refill(user_domain: String, dc: i32, is_media: bool, cancel: CancellationToken) {
     if !crate::config::is_screen_on()
+        || crate::config::get_battery_qos_level() >= 2
+        || crate::network_profile::is_network_offline()
         || !CFPROXY_ENABLED.load(Ordering::Relaxed)
         || crate::cfproxy::is_uplink_temporarily_blocked()
     {
@@ -1514,6 +1522,10 @@ pub fn ensure_warm_pool_housekeeper(cancel: CancellationToken) {
     spawn_task(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(30));
         loop {
+            let pwr_notified = crate::config::POWER_STATE_NOTIFY.notified();
+            tokio::pin!(pwr_notified);
+            pwr_notified.as_mut().enable();
+
             let pairs: Vec<(Socks5WarmKey, Arc<Socks5Slot>)> = {
                 let r = SOCKS5_WARM_SLOTS.read();
                 r.iter().map(|(k, v)| (*k, v.clone())).collect()
@@ -1536,8 +1548,63 @@ pub fn ensure_warm_pool_housekeeper(cancel: CancellationToken) {
                 }
             }
 
+            let has_ready = pairs.iter().any(|(_, s)| s.ready_count() > 0);
+            if has_ready {
+                let power_save = crate::config::is_power_save_mode();
+                let qos = crate::config::get_battery_qos_level();
+                let screen_off = !crate::config::is_screen_on();
+                if power_save || qos >= 2 {
+                    scrub_idle_warm_pool();
+                    crate::cf_h2::evict_idle_lanes();
+                    continue;
+                }
+                if screen_off {
+                    // Debounce brief screen toggles (12s) before scrubbing warm standby slots.
+                    let wake_notified = crate::config::SCREEN_WAKE_NOTIFY.notified();
+                    tokio::pin!(wake_notified);
+                    wake_notified.as_mut().enable();
+                    let sleep_debounce = tokio::time::sleep(Duration::from_secs(12));
+                    tokio::pin!(sleep_debounce);
+                    loop {
+                        tokio::select! {
+                            _ = cancel.cancelled() => return,
+                            _ = &mut wake_notified => break,
+                            _ = &mut pwr_notified => {
+                                if crate::config::is_screen_on()
+                                    && !crate::config::is_power_save_mode()
+                                    && crate::config::get_battery_qos_level() < 2
+                                {
+                                    break;
+                                }
+                                if crate::config::is_power_save_mode()
+                                    || crate::config::get_battery_qos_level() >= 2
+                                {
+                                    scrub_idle_warm_pool();
+                                    crate::cf_h2::evict_idle_lanes();
+                                    break;
+                                }
+                                pwr_notified.set(crate::config::POWER_STATE_NOTIFY.notified());
+                                pwr_notified.as_mut().enable();
+                            }
+                            _ = &mut sleep_debounce => {
+                                if !crate::config::is_screen_on()
+                                    || crate::config::is_power_save_mode()
+                                    || crate::config::get_battery_qos_level() >= 2
+                                {
+                                    scrub_idle_warm_pool();
+                                    crate::cf_h2::evict_idle_lanes();
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+
             tokio::select! {
                 _ = cancel.cancelled() => break,
+                _ = &mut pwr_notified => {}
                 _ = interval.tick() => {
                     let is_mobile = MOBILE_NETWORK.load(Ordering::Relaxed);
                     // Evict expired idle sockets without spawning background replacement dials;
@@ -1577,6 +1644,7 @@ pub fn ensure_warm_pool_housekeeper(cancel: CancellationToken) {
                             });
                         }
                     }
+                    crate::cf_h2::evict_idle_lanes();
                 }
             }
         }
@@ -1871,7 +1939,7 @@ pub async fn socks5_acquire_upstream_ws(
             || err_opt
                 .as_ref()
                 .is_some_and(crate::ws::is_network_unreachable_error);
-        if !is_429 && !is_unreachable {
+        if !is_429 && !is_unreachable && crate::config::get_battery_qos_level() < 2 {
             ldebug!("SOCKS5 custom worker {} initial dial failed; retrying once...", user_domain);
             tokio::time::sleep(Duration::from_millis(50)).await;
             if !cancel_token.is_cancelled() && !crate::network_profile::is_network_offline() {
@@ -1957,8 +2025,52 @@ pub async fn bounded_write<W: tokio::io::AsyncWriteExt + Unpin>(
     cancel: &CancellationToken,
     timeout_dur: Duration,
 ) -> Result<(), std::io::Error> {
-    let deadline = tokio::time::Instant::now() + timeout_dur;
+    if cancel.is_cancelled() {
+        return Err(std::io::ErrorKind::Interrupted.into());
+    }
     let mut written = 0;
+    if !timeout_dur.is_zero() {
+        while written < data.len() {
+            if cancel.is_cancelled() {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            let mut polled = false;
+            enum FastPoll {
+                Ready(std::io::Result<usize>),
+                Pending,
+            }
+            let step = std::future::poll_fn(|cx| {
+                if !polled {
+                    polled = true;
+                    match std::pin::Pin::new(&mut *writer).poll_write(cx, &data[written..]) {
+                        std::task::Poll::Ready(res) => std::task::Poll::Ready(FastPoll::Ready(res)),
+                        std::task::Poll::Pending => std::task::Poll::Ready(FastPoll::Pending),
+                    }
+                } else {
+                    std::task::Poll::Ready(FastPoll::Pending)
+                }
+            })
+            .await;
+            match step {
+                FastPoll::Ready(Ok(0)) => return Err(std::io::ErrorKind::WriteZero.into()),
+                FastPoll::Ready(Ok(n)) => written += n,
+                FastPoll::Ready(Err(error)) => {
+                    return Err(std::io::Error::new(
+                        error.kind(),
+                        format!(
+                            "bridge write stopped after {written}/{} bytes: {error}",
+                            data.len()
+                        ),
+                    ));
+                }
+                FastPoll::Pending => break,
+            }
+        }
+    }
+    if written >= data.len() {
+        return Ok(());
+    }
+    let deadline = tokio::time::Instant::now() + timeout_dur;
     while written < data.len() {
         let result = tokio::select! {
             biased;
@@ -1981,6 +2093,44 @@ pub async fn bounded_write<W: tokio::io::AsyncWriteExt + Unpin>(
         }
     }
     Ok(())
+}
+
+/// Non-blocking `try_write` fast path on a TCP write half before entering `bounded_write`.
+pub async fn bounded_write_tcp_half(
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    data: &[u8],
+    cancel: &CancellationToken,
+    timeout_dur: Duration,
+) -> Result<(), std::io::Error> {
+    if cancel.is_cancelled() {
+        return Err(std::io::ErrorKind::Interrupted.into());
+    }
+    let mut written = 0;
+    if !timeout_dur.is_zero() {
+        while written < data.len() {
+            if cancel.is_cancelled() {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            match writer.try_write(&data[written..]) {
+                Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+                Ok(n) => written += n,
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) => {
+                    return Err(std::io::Error::new(
+                        error.kind(),
+                        format!(
+                            "bridge write stopped after {written}/{} bytes: {error}",
+                            data.len()
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    if written >= data.len() {
+        return Ok(());
+    }
+    bounded_write(writer, &data[written..], cancel, timeout_dur).await
 }
 
 /// Bounded async shutdown that emits a FIN segment to half-close the writer direction.
@@ -2163,16 +2313,33 @@ pub async fn bridge_socks5_ws_isolated(
                 }
                 Ok(Ok(n)) => {
                     activity_up.touch();
-                    total_up_clone.fetch_add(n as u64, Ordering::Relaxed);
-                    stats.bytes_up.fetch_add(n as i64, Ordering::Relaxed);
-                    stats.socks5_bytes_up.fetch_add(n as i64, Ordering::Relaxed);
+                    let mut filled = n;
+                    while filled < buf.len() {
+                        match c_read.try_read(&mut buf[filled..]) {
+                            Ok(0) => break,
+                            Ok(more) => filled += more,
+                            Err(_) => break,
+                        }
+                    }
+                    total_up_clone.fetch_add(filled as u64, Ordering::Relaxed);
+                    stats.bytes_up.fetch_add(filled as i64, Ordering::Relaxed);
+                    stats.socks5_bytes_up.fetch_add(filled as i64, Ordering::Relaxed);
 
                     if let (Some(ref mut s), Some(ref mut d), Some(ref mut e)) = (&mut splitter, &mut clt_dec, &mut tg_enc) {
-                        s.process_in_place_into(&mut buf[..n], d, e, &mut split_scratch, &mut split_ranges);
+                        s.process_in_place_into(&mut buf[..filled], d, e, &mut split_scratch, &mut split_ranges);
                         if !split_ranges.is_empty() {
-                            let send_res = tokio::select! {
-                                _ = bridge_cancel_up.cancelled() => Err(WsError::Other("cancelled".to_string())),
-                                r = ws_up.send_ranges(&buf[..n], &split_scratch, &split_ranges) => r,
+                            let send_res = match crate::bridge::bounded_io(
+                                ws_up.send_ranges(&buf[..filled], &split_scratch, &split_ranges),
+                                &bridge_cancel_up,
+                                BRIDGE_WRITE_TIMEOUT,
+                            )
+                            .await
+                            {
+                                Ok(r) => r,
+                                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                                    Err(WsError::Other("cancelled".to_string()))
+                                }
+                                Err(_) => Err(WsError::Timeout),
                             };
                             if let Err(e) = send_res {
                                 ldebug!("Bridge WS upstream send_batch error: {:?}", e);
@@ -2185,9 +2352,18 @@ pub async fn bridge_socks5_ws_isolated(
                             }
                         }
                     } else {
-                        let send_res = tokio::select! {
-                            _ = bridge_cancel_up.cancelled() => Err(WsError::Other("cancelled".to_string())),
-                            r = ws_up.send_chunked(&buf[..n], WS_BRIDGE_CHUNK_SIZE) => r,
+                        let send_res = match crate::bridge::bounded_io(
+                            ws_up.send_chunked(&buf[..filled], WS_BRIDGE_CHUNK_SIZE),
+                            &bridge_cancel_up,
+                            BRIDGE_WRITE_TIMEOUT,
+                        )
+                        .await
+                        {
+                            Ok(r) => r,
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                                Err(WsError::Other("cancelled".to_string()))
+                            }
+                            Err(_) => Err(WsError::Timeout),
                         };
                         if let Err(e) = send_res {
                             ldebug!("Bridge WS upstream send error: {:?}", e);
@@ -2227,6 +2403,7 @@ pub async fn bridge_socks5_ws_isolated(
                 .unwrap_or_else(|error| Err(WsError::Io(error)));
             match res {
                 Ok(()) => {
+                    while data.len() < 128 * 1024 && ws_down.try_recv_buffered_append(&mut data) {}
                     if data.is_empty() {
                         continue;
                     }
@@ -2249,27 +2426,29 @@ pub async fn bridge_socks5_ws_isolated(
                         }
                     }
 
-                    let current_total = total_down_clone.load(Ordering::Relaxed);
-                    if current_total >= 64 * 1024 {
-                        let now = Instant::now();
-                        let elapsed = now.duration_since(last_progress_log);
-                        if elapsed >= Duration::from_secs(5) {
-                            let delta_b = current_total.saturating_sub(last_progress_bytes);
-                            let speed = (delta_b as f64 / 1024.0) / elapsed.as_secs_f64();
-                            crate::ldebug!(
-                                "SOCKS5 DC{}{} transfer: rx={:.1} KB ({:.1} KB/s)",
-                                dc,
-                                if is_media { " (media)" } else { "" },
-                                current_total as f64 / 1024.0,
-                                speed
-                            );
-                            last_progress_log = now;
-                            last_progress_bytes = current_total;
+                    if crate::config::LOG_VERBOSE.load(Ordering::Relaxed) {
+                        let current_total = total_down_clone.load(Ordering::Relaxed);
+                        if current_total >= 64 * 1024 {
+                            let now = Instant::now();
+                            let elapsed = now.duration_since(last_progress_log);
+                            if elapsed >= Duration::from_secs(5) {
+                                let delta_b = current_total.saturating_sub(last_progress_bytes);
+                                let speed = (delta_b as f64 / 1024.0) / elapsed.as_secs_f64();
+                                crate::ldebug!(
+                                    "SOCKS5 DC{}{} transfer: rx={:.1} KB ({:.1} KB/s)",
+                                    dc,
+                                    if is_media { " (media)" } else { "" },
+                                    current_total as f64 / 1024.0,
+                                    speed
+                                );
+                                last_progress_log = now;
+                                last_progress_bytes = current_total;
+                            }
                         }
                     }
 
                     if let Err(e) =
-                        bounded_write(&mut c_write, &data, &bridge_cancel_down, BRIDGE_WRITE_TIMEOUT)
+                        bounded_write_tcp_half(&mut c_write, &data, &bridge_cancel_down, BRIDGE_WRITE_TIMEOUT)
                             .await
                     {
                         ldebug!("Bridge WS client write error: {}", e);
@@ -2388,9 +2567,14 @@ pub async fn bridge_socks5_stream<S>(
         STATS.bytes_down.fetch_add(init_len, Ordering::Relaxed);
         STATS.socks5_bytes_down.fetch_add(init_len, Ordering::Relaxed);
     }
+    let buf_sz = if crate::config::get_battery_qos_level() >= 2 {
+        32 * 1024
+    } else {
+        64 * 1024
+    };
     let copy_res = tokio::select! {
         _ = cancel_token.cancelled() => Ok((0, 0)),
-        res = tokio::io::copy_bidirectional(&mut client, &mut upstream) => res,
+        res = tokio::io::copy_bidirectional_with_sizes(&mut client, &mut upstream, buf_sz, buf_sz) => res,
     };
     if let Ok((up_b, down_b)) = copy_res {
         if up_b > 0 {

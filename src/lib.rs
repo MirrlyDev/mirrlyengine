@@ -68,7 +68,8 @@ pub fn build_stats_json() -> String {
         })
         .unwrap_or((0, 0));
 
-    serde_json::json!({
+    let telemetry = config::get_device_power_telemetry();
+    let mut obj = serde_json::json!({
         "connections_total": STATS.connections_total.load(Ordering::Relaxed),
         "connections_active": STATS.connections_active.load(Ordering::Relaxed),
         "connections_ws": STATS.connections_ws.load(Ordering::Relaxed),
@@ -108,8 +109,91 @@ pub fn build_stats_json() -> String {
         "mtproto_429_hits": STATS.mtproto_429_cooldown_hits.load(Ordering::Relaxed),
         "mtproto_warm_ready": mtproto_warm_ready,
         "mtproto_warm_target": mtproto_warm_target,
-    })
-    .to_string()
+    });
+    if let Some(map) = obj.as_object_mut() {
+        map.insert(
+            "effective_qos_level".to_string(),
+            serde_json::json!(config::get_battery_qos_level()),
+        );
+        map.insert(
+            "effective_qos_reason".to_string(),
+            serde_json::json!(config::get_effective_qos_reason()),
+        );
+        map.insert(
+            "device_temp_tenths_c".to_string(),
+            serde_json::json!(telemetry.temp_tenths_c),
+        );
+        map.insert(
+            "device_current_ma".to_string(),
+            serde_json::json!(telemetry.current_now_ma),
+        );
+        map.insert(
+            "device_thermal_status".to_string(),
+            serde_json::json!(telemetry.thermal_status),
+        );
+
+        let bal = balancer::BALANCER.read().get_health_summary();
+        let tls = tls_observability::TLS_TRACKER.read().get_status();
+        let (h2_pooled_lanes, h2_unsupported_domains) = cf_h2::summary_counts();
+        let (ap_enabled, ap_diag, tspu_16kb) = autopilot::get_live_diagnosis_snapshot();
+        map.insert(
+            "balancer_active_domain".to_string(),
+            serde_json::json!(bal.active_domain),
+        );
+        map.insert(
+            "balancer_healthy_domains".to_string(),
+            serde_json::json!(bal.healthy_domain_count),
+        );
+        map.insert(
+            "balancer_total_domains".to_string(),
+            serde_json::json!(bal.total_domain_count),
+        );
+        map.insert(
+            "balancer_useful_successes".to_string(),
+            serde_json::json!(bal.total_useful_success_count),
+        );
+        map.insert(
+            "balancer_failures".to_string(),
+            serde_json::json!(bal.total_failure_count),
+        );
+        map.insert(
+            "h2_pooled_lanes".to_string(),
+            serde_json::json!(h2_pooled_lanes),
+        );
+        map.insert(
+            "h2_unsupported_domains".to_string(),
+            serde_json::json!(h2_unsupported_domains),
+        );
+        map.insert(
+            "tls_full_handshakes".to_string(),
+            serde_json::json!(tls.total_full_handshakes),
+        );
+        map.insert(
+            "tls_resumed_handshakes".to_string(),
+            serde_json::json!(tls.total_resumed_handshakes),
+        );
+        map.insert(
+            "tls_handshake_failures".to_string(),
+            serde_json::json!(tls.total_handshake_failures),
+        );
+        map.insert(
+            "autopilot_enabled".to_string(),
+            serde_json::json!(ap_enabled),
+        );
+        map.insert(
+            "autopilot_diagnosis".to_string(),
+            serde_json::json!(ap_diag),
+        );
+        map.insert(
+            "tspu_16kb_detected".to_string(),
+            serde_json::json!(tspu_16kb),
+        );
+        map.insert(
+            "socks5_optimistic_enabled".to_string(),
+            serde_json::json!(config::SOCKS5_OPTIMISTIC_RESPONSE.load(Ordering::Relaxed)),
+        );
+    }
+    obj.to_string()
 }
 
 struct ListenerDoneSignal(Option<std::sync::mpsc::SyncSender<()>>);
@@ -234,11 +318,22 @@ pub(crate) fn runtime() -> &'static Runtime {
             worker_threads
         );
 
+        let event_interval = if cfg!(any(target_os = "android", target_os = "ios")) {
+            127
+        } else {
+            61
+        };
+        let global_interval = if cfg!(any(target_os = "android", target_os = "ios")) {
+            61
+        } else {
+            31
+        };
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(worker_threads)
             .thread_name("mirrly-rt")
-            .event_interval(61)
-            .max_blocking_threads(32)
+            .event_interval(event_interval)
+            .global_queue_interval(global_interval)
+            .max_blocking_threads(platform::default_max_blocking_threads())
             .enable_all()
             .build()
             .expect("failed to build global tokio runtime")
@@ -2595,6 +2690,18 @@ mod stats_json_tests {
         assert!(parsed["socks5_running"].is_boolean());
         assert!(parsed["socks5_warm_ready"].is_u64());
         assert!(parsed["mtproto_warm_ready"].is_u64());
+        assert!(parsed["effective_qos_level"].is_i64());
+        assert!(parsed["effective_qos_reason"].is_string());
+        assert!(parsed["balancer_healthy_domains"].is_u64());
+        assert!(parsed["balancer_total_domains"].is_u64());
+        assert!(parsed["h2_pooled_lanes"].is_u64());
+        assert!(parsed["h2_unsupported_domains"].is_u64());
+        assert!(parsed["tls_full_handshakes"].is_u64());
+        assert!(parsed["tls_handshake_failures"].is_u64());
+        assert!(parsed["autopilot_enabled"].is_boolean());
+        assert!(parsed["autopilot_diagnosis"].is_string());
+        assert!(parsed["tspu_16kb_detected"].is_boolean());
+        assert!(parsed["socks5_optimistic_enabled"].is_boolean());
 
         STATS.connections_active.store(0, Ordering::Relaxed);
         STATS.dec_connections_active();

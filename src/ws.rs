@@ -1,5 +1,5 @@
 use crate::config::*;
-use crate::crypto::xor_mask_in_place;
+use crate::crypto::append_xor_masked;
 use base64::Engine;
 use byteorder::{BigEndian, ByteOrder};
 use rand::RngCore;
@@ -13,7 +13,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufRead, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+    ReadBuf,
+};
 use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
@@ -1152,7 +1155,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TlsClientHelloSplitStream<S> {
 // ---------------------------------------------------------------------------
 
 pub enum WsStream {
-    Tls(TlsStream<TlsClientHelloSplitStream<TcpStream>>),
+    Tls(Box<TlsStream<TlsClientHelloSplitStream<TcpStream>>>),
     Plain(TcpStream),
 }
 
@@ -1187,7 +1190,7 @@ impl AsyncRead for WsStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
         match self.get_mut() {
-            WsStream::Tls(s) => Pin::new(s).poll_read(cx, buf),
+            WsStream::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
             WsStream::Plain(s) => Pin::new(s).poll_read(cx, buf),
         }
     }
@@ -1200,21 +1203,21 @@ impl AsyncWrite for WsStream {
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         match self.get_mut() {
-            WsStream::Tls(s) => Pin::new(s).poll_write(cx, buf),
+            WsStream::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
             WsStream::Plain(s) => Pin::new(s).poll_write(cx, buf),
         }
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         match self.get_mut() {
-            WsStream::Tls(s) => Pin::new(s).poll_flush(cx),
+            WsStream::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
             WsStream::Plain(s) => Pin::new(s).poll_flush(cx),
         }
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         match self.get_mut() {
-            WsStream::Tls(s) => Pin::new(s).poll_shutdown(cx),
+            WsStream::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
             WsStream::Plain(s) => Pin::new(s).poll_shutdown(cx),
         }
     }
@@ -1238,7 +1241,6 @@ pub struct RawWebSocket {
     raw_sock: std::os::windows::io::RawSocket,
     pub closed: AtomicBool,
     closed_token: CancellationToken,
-    buffered_payload: tokio::sync::Mutex<Option<Vec<u8>>>,
     pub early_data_sent: bool,
     pub flow_controlled: bool,
     last_frame_activity_ms: AtomicU64,
@@ -1261,48 +1263,46 @@ pub struct HeartbeatPolicy {
 
 impl HeartbeatPolicy {
     pub fn effective() -> Self {
-        let profile = crate::network_profile::get_profile();
-        if profile.websocket_keep_alive_seconds > 0 {
-            let base = profile.websocket_keep_alive_seconds.clamp(15, 120);
-            let effective_secs = crate::config::effective_keep_alive_secs_with_qos(
-                if !profile.screen_on || profile.power_save_mode {
-                    base.max(60)
-                } else {
-                    base
-                },
-            );
+        let screen_on = crate::config::is_screen_on();
+        let power_save = crate::config::is_power_save_mode();
+        let cellular = crate::network_profile::is_cellular_fast();
+        let configured_secs = crate::network_profile::websocket_keep_alive_secs_fast();
+
+        // Screen-off / power-saver background radio preservation: allow NAT mappings to rest
+        // up to 120s instead of waking the modem every 15-60s while asleep.
+        if !screen_on || power_save {
+            return Self {
+                idle_before_ping: Duration::from_secs(120),
+                pong_deadline: Duration::from_secs(20),
+            };
+        }
+
+        if configured_secs > 0 {
+            let base = configured_secs.clamp(15, 120);
+            let effective_secs = crate::config::effective_keep_alive_secs_with_qos(base);
             let idle = Duration::from_secs(effective_secs);
             return Self {
                 idle_before_ping: idle,
                 pong_deadline: Duration::from_secs((idle.as_secs() / 2).clamp(10, 25)),
             };
         }
-        match (profile.power_save_mode, profile.screen_on, profile.cellular) {
-            (true, _, _) => Self {
-                idle_before_ping: Duration::from_secs(60),
-                pong_deadline: Duration::from_secs(20),
-            },
-            (false, false, _) => Self {
-                idle_before_ping: Duration::from_secs(60),
-                pong_deadline: Duration::from_secs(20),
-            },
-            (false, true, true) => Self {
-                idle_before_ping: Duration::from_secs(45),
-                pong_deadline: Duration::from_secs(20),
-            },
-            (false, true, false) => Self {
-                idle_before_ping: Duration::from_secs(60),
-                pong_deadline: Duration::from_secs(20),
-            },
+
+        let default_base = if cellular { 45 } else { 60 };
+        let effective_secs = crate::config::effective_keep_alive_secs_with_qos(default_base);
+        Self {
+            idle_before_ping: Duration::from_secs(effective_secs),
+            pong_deadline: Duration::from_secs(20),
         }
     }
 }
 
 static HEARTBEAT_EPOCH: Lazy<Instant> = Lazy::new(Instant::now);
+// Start monotonic clock at 1h (multiple of 5s coalescing grid) so elapsed backdates near process startup never saturate to 0.
+const HEARTBEAT_EPOCH_BASE_MS: u64 = 3_600_000;
 
 #[inline]
 fn heartbeat_now_ms() -> u64 {
-    HEARTBEAT_EPOCH.elapsed().as_millis() as u64
+    HEARTBEAT_EPOCH_BASE_MS.saturating_add(HEARTBEAT_EPOCH.elapsed().as_millis() as u64)
 }
 
 impl RawWebSocket {
@@ -1398,6 +1398,8 @@ impl RawWebSocket {
         if policy_override.is_none() {
             self.refresh_tcp_keepalive();
         }
+        let mut last_screen_on = crate::config::is_screen_on();
+        let mut wake_pong_deadline_active = false;
         loop {
             if self.is_closed() {
                 self.closed_token.cancel();
@@ -1418,22 +1420,28 @@ impl RawWebSocket {
                 };
                 match pending {
                     Some((_, sent_at)) => {
+                        let active_deadline = if wake_pong_deadline_active {
+                            Duration::from_secs(6).min(policy.pong_deadline)
+                        } else {
+                            policy.pong_deadline
+                        };
                         if self.ping_sending.load(Ordering::Acquire) {
-                            (0, Duration::from_secs(1).min(policy.pong_deadline))
+                            (0, Duration::from_secs(1).min(active_deadline))
                         } else {
                             let elapsed_sent = now.saturating_duration_since(sent_at);
-                            if elapsed_sent >= policy.pong_deadline
-                                && elapsed_rx >= policy.pong_deadline
+                            if elapsed_sent >= active_deadline
+                                && elapsed_rx >= active_deadline
                             {
                                 (2, Duration::ZERO)
                             } else {
-                                let rem_sent = policy.pong_deadline.saturating_sub(elapsed_sent);
-                                let rem_rx = policy.pong_deadline.saturating_sub(elapsed_rx);
+                                let rem_sent = active_deadline.saturating_sub(elapsed_sent);
+                                let rem_rx = active_deadline.saturating_sub(elapsed_rx);
                                 (0, rem_sent.max(rem_rx))
                             }
                         }
                     }
                     None => {
+                        wake_pong_deadline_active = false;
                         if elapsed_rx >= policy.idle_before_ping {
                             (1, Duration::ZERO)
                         } else {
@@ -1502,9 +1510,45 @@ impl RawWebSocket {
                     }
                     _ = crate::config::POWER_STATE_NOTIFY.notified() => {
                         self.refresh_tcp_keepalive();
+                        let now_on = crate::config::is_screen_on();
+                        let woke = !last_screen_on && now_on;
+                        last_screen_on = now_on;
+                        if woke {
+                            let cur_elapsed_rx = Duration::from_millis(
+                                heartbeat_now_ms().saturating_sub(
+                                    self.last_frame_activity_ms.load(Ordering::Relaxed),
+                                ),
+                            );
+                            if cur_elapsed_rx >= Duration::from_secs(15)
+                                && !self.awaiting_pong_active.load(Ordering::Acquire)
+                            {
+                                wake_pong_deadline_active = true;
+                                tokio::select! {
+                                    _ = cancel.cancelled() => return Ok(()),
+                                    result = self.send_heartbeat_ping() => result?,
+                                }
+                            }
+                        }
                     }
                     _ = crate::config::SCREEN_WAKE_NOTIFY.notified() => {
                         self.refresh_tcp_keepalive();
+                        last_screen_on = crate::config::is_screen_on();
+                        if last_screen_on {
+                            let cur_elapsed_rx = Duration::from_millis(
+                                heartbeat_now_ms().saturating_sub(
+                                    self.last_frame_activity_ms.load(Ordering::Relaxed),
+                                ),
+                            );
+                            if cur_elapsed_rx >= Duration::from_secs(15)
+                                && !self.awaiting_pong_active.load(Ordering::Acquire)
+                            {
+                                wake_pong_deadline_active = true;
+                                tokio::select! {
+                                    _ = cancel.cancelled() => return Ok(()),
+                                    result = self.send_heartbeat_ping() => result?,
+                                }
+                            }
+                        }
                     }
                     _ = tokio::time::sleep(delay) => {}
                 }
@@ -1519,8 +1563,13 @@ impl RawWebSocket {
         let raw_sock = extract_raw_sock(&stream);
         let (read_half, write_half) = tokio::io::split(WsStream::Plain(stream));
         let now_ms = heartbeat_now_ms();
+        let reader_cap = if crate::config::get_battery_qos_level() >= 2 {
+            32 * 1024
+        } else {
+            64 * 1024
+        };
         Self {
-            reader: tokio::sync::Mutex::new(BufReader::with_capacity(32 * 1024, read_half)),
+            reader: tokio::sync::Mutex::new(BufReader::with_capacity(reader_cap, read_half)),
             writer: tokio::sync::Mutex::new(WriterState {
                 half: write_half,
                 scratch: Vec::with_capacity(4096),
@@ -1529,7 +1578,6 @@ impl RawWebSocket {
             raw_sock,
             closed: AtomicBool::new(false),
             closed_token: CancellationToken::new(),
-            buffered_payload: tokio::sync::Mutex::new(None),
             early_data_sent: false,
             flow_controlled: false,
             last_frame_activity_ms: AtomicU64::new(now_ms),
@@ -1543,6 +1591,23 @@ impl RawWebSocket {
             colo: String::new(),
             asn: String::new(),
         }
+    }
+
+    #[cfg(any(test, feature = "heartbeat-test-utils"))]
+    #[doc(hidden)]
+    pub fn set_last_frame_activity_age_ms_for_test(&self, age_ms: u64) {
+        let target = heartbeat_now_ms().saturating_sub(age_ms);
+        self.last_frame_activity_ms.store(target, Ordering::Release);
+    }
+
+    #[cfg(any(test, feature = "heartbeat-test-utils"))]
+    #[doc(hidden)]
+    pub async fn run_effective_heartbeat_for_test(
+        &self,
+        cancel: CancellationToken,
+    ) -> Result<(), WsError> {
+        self.run_heartbeat_loop(cancel, None, Duration::from_secs(1), false)
+            .await
     }
 
     #[cfg(any(test, feature = "heartbeat-test-utils"))]
@@ -1855,10 +1920,31 @@ impl RawWebSocket {
         buf: &[u8],
         timeout: Duration,
     ) -> Result<(), WsError> {
-        let io_fut = async {
+        let mut io_fut = std::pin::pin!(async {
             half.write_all(buf).await?;
             half.flush().await
-        };
+        });
+        if !timeout.is_zero() {
+            let mut polled = false;
+            if let Some(res) = std::future::poll_fn(|cx| {
+                if !polled {
+                    polled = true;
+                    match std::future::Future::poll(io_fut.as_mut(), cx) {
+                        Poll::Ready(out) => Poll::Ready(Some(out)),
+                        Poll::Pending => Poll::Ready(None),
+                    }
+                } else {
+                    Poll::Ready(None)
+                }
+            })
+            .await
+            {
+                return res.map_err(|e| {
+                    self.mark_closed();
+                    WsError::Io(e)
+                });
+            }
+        }
         match tokio::time::timeout(timeout, io_fut).await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => {
@@ -1880,6 +1966,58 @@ impl RawWebSocket {
 
     pub async fn recv_into(&self, out: &mut Vec<u8>) -> Result<(), WsError> {
         self.recv_inner_into(None, out).await
+    }
+
+    /// Synchronously drains one complete unfragmented binary/text frame already sitting
+    /// inside `BufReader` memory without awaiting or performing any OS read syscall.
+    /// Returns `false` for partial, fragmented, or control frames so the normal async path
+    /// handles deadlines, CLOSE, PING/PONG, and fragmentation cleanly.
+    pub fn try_recv_buffered_append(&self, out: &mut Vec<u8>) -> bool {
+        if self.is_closed() {
+            return false;
+        }
+        let Ok(mut reader) = self.reader.try_lock() else {
+            return false;
+        };
+        let buf = reader.buffer();
+        if buf.len() < 2 {
+            return false;
+        }
+        let fin = (buf[0] & 0x80) != 0;
+        let rsv = buf[0] & 0x70;
+        let opcode = buf[0] & 0x0F;
+        let has_mask = (buf[1] & 0x80) != 0;
+        if !fin || rsv != 0 || has_mask || (opcode != OP_BINARY && opcode != OP_TEXT) {
+            return false;
+        }
+        let len_code = buf[1] & 0x7F;
+        let (hdr_len, payload_len) = if len_code < 126 {
+            (2usize, len_code as usize)
+        } else if len_code == 126 {
+            if buf.len() < 4 {
+                return false;
+            }
+            (4usize, BigEndian::read_u16(&buf[2..4]) as usize)
+        } else {
+            if buf.len() < 10 {
+                return false;
+            }
+            let raw = BigEndian::read_u64(&buf[2..10]);
+            if raw > MAX_FRAME_PAYLOAD {
+                return false;
+            }
+            (10usize, raw as usize)
+        };
+        let Some(total_len) = hdr_len.checked_add(payload_len) else {
+            return false;
+        };
+        if buf.len() < total_len {
+            return false;
+        }
+        out.extend_from_slice(&buf[hdr_len..total_len]);
+        reader.consume(total_len);
+        self.record_frame_activity();
+        true
     }
 
     /// Sends an RFC 6455 CLOSE control frame without locally cancelling `closed_token`,
@@ -1925,11 +2063,6 @@ impl RawWebSocket {
         deadline: Option<tokio::time::Instant>,
         out: &mut Vec<u8>,
     ) -> Result<(), WsError> {
-        if let Some(buf) = self.buffered_payload.lock().await.take() {
-            self.record_frame_activity();
-            *out = buf;
-            return Ok(());
-        }
         let mut assembling_buf: Option<Vec<u8>> = None;
         loop {
             if self.is_closed() {
@@ -2100,6 +2233,48 @@ async fn read_frame_locked_into(
     awaiting_pong: &parking_lot::Mutex<Option<(u64, Instant)>>,
     out: &mut Vec<u8>,
 ) -> Result<(bool, u8), WsError> {
+    {
+        let buf = reader.buffer();
+        if buf.len() >= 2 {
+            let fin = (buf[0] & 0x80) != 0;
+            let rsv = buf[0] & 0x70;
+            let opcode = buf[0] & 0x0F;
+            let has_mask = (buf[1] & 0x80) != 0;
+            let len_code = buf[1] & 0x7F;
+            let valid_opcode = matches!(
+                opcode,
+                OP_CONTINUATION | OP_TEXT | OP_BINARY | OP_CLOSE | OP_PING | OP_PONG
+            );
+            let valid_ctrl = opcode < 0x8 || (fin && len_code <= 125);
+            if rsv == 0 && !has_mask && valid_opcode && valid_ctrl {
+                let parsed = if len_code < 126 {
+                    Some((2usize, len_code as u64))
+                } else if len_code == 126 && buf.len() >= 4 {
+                    Some((4usize, BigEndian::read_u16(&buf[2..4]) as u64))
+                } else if len_code == 127 && buf.len() >= 10 {
+                    Some((10usize, BigEndian::read_u64(&buf[2..10])))
+                } else {
+                    None
+                };
+                if let Some((hdr_len, length)) = parsed {
+                    if length <= MAX_FRAME_PAYLOAD {
+                        let total = hdr_len.saturating_add(length as usize);
+                        if buf.len() >= total {
+                            out.clear();
+                            out.extend_from_slice(&buf[hdr_len..total]);
+                            reader.consume(total);
+                            last_frame_activity_ms.store(heartbeat_now_ms(), Ordering::Relaxed);
+                            if awaiting_pong_active.swap(false, Ordering::AcqRel) {
+                                *awaiting_pong.lock() = None;
+                            }
+                            return Ok((fin, opcode));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let mut hdr = [0u8; 2];
     read_exact_active(
         reader,
@@ -2183,18 +2358,53 @@ async fn read_frame_locked_into(
         )));
     }
     let len = length as usize;
-    out.resize(len, 0);
-    if len > 0 {
-        read_exact_active(
-            reader,
-            out,
-            last_frame_activity_ms,
-            awaiting_pong_active,
-            awaiting_pong,
-        )
-        .await?;
-    }
+    read_exact_into_vec_active(
+        reader,
+        len,
+        last_frame_activity_ms,
+        awaiting_pong_active,
+        awaiting_pong,
+        out,
+    )
+    .await?;
     Ok((fin, opcode))
+}
+
+async fn read_exact_into_vec_active(
+    reader: &mut BufReader<tokio::io::ReadHalf<WsStream>>,
+    len: usize,
+    last_frame_activity_ms: &AtomicU64,
+    awaiting_pong_active: &AtomicBool,
+    awaiting_pong: &parking_lot::Mutex<Option<(u64, Instant)>>,
+    out: &mut Vec<u8>,
+) -> Result<(), WsError> {
+    out.clear();
+    if len == 0 {
+        return Ok(());
+    }
+    out.reserve(len);
+    let mut reads = 0u32;
+    while out.len() < len {
+        let take = {
+            let avail = reader.fill_buf().await?;
+            if avail.is_empty() {
+                return Err(WsError::Io(std::io::ErrorKind::UnexpectedEof.into()));
+            }
+            let need = len - out.len();
+            let take = avail.len().min(need);
+            out.extend_from_slice(&avail[..take]);
+            take
+        };
+        reader.consume(take);
+        reads += 1;
+        if reads > 1 {
+            last_frame_activity_ms.store(heartbeat_now_ms(), Ordering::Relaxed);
+            if awaiting_pong_active.swap(false, Ordering::AcqRel) {
+                *awaiting_pong.lock() = None;
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn read_exact_active(
@@ -2283,9 +2493,7 @@ pub fn append_frame_ext(out: &mut Vec<u8>, opcode: u8, data: &[u8], mask: bool, 
     if mask {
         let mask_key = fast_ws_mask_key();
         out.extend_from_slice(&mask_key);
-        let payload_start = out.len();
-        out.extend_from_slice(data);
-        xor_mask_in_place(&mut out[payload_start..], &mask_key);
+        append_xor_masked(out, data, &mask_key);
     } else {
         out.extend_from_slice(data);
     }
@@ -2521,15 +2729,14 @@ pub fn server_name(domain: &str) -> ServerName<'static> {
 /// Uses the committed FSM profile, so RTT samples cannot bypass its dwell/cooldown.
 pub fn compute_happy_eyeballs_delay() -> Duration {
     committed_happy_eyeballs_delay(
-        crate::network_profile::get_profile().happy_eyeballs_delay_ms,
+        crate::network_profile::happy_eyeballs_delay_ms_fast(),
         MOBILE_NETWORK.load(Ordering::Relaxed),
     )
 }
 
 fn committed_happy_eyeballs_delay(committed_ms: u64, is_mobile: bool) -> Duration {
     let delay = if committed_ms == 0 {
-        let profile = crate::network_profile::get_profile();
-        let rtt = profile.transport_sli.smoothed_rtt_ms;
+        let (rtt, _, _, _) = crate::network_profile::sli_metrics_fast();
         if rtt > 0 {
             crate::config::HAPPY_EYEBALLS_RANGE_MS.clamp(rtt as u64)
         } else if is_mobile {
@@ -2605,7 +2812,12 @@ pub async fn ws_upgrade_stream(
         Err(_) => return Err(WsError::Timeout),
     }
 
-    let mut bufreader = BufReader::with_capacity(32 * 1024, read_half);
+    let reader_cap = if crate::config::get_battery_qos_level() >= 2 {
+        32 * 1024
+    } else {
+        64 * 1024
+    };
+    let mut bufreader = BufReader::with_capacity(reader_cap, read_half);
 
     let mut response_lines: Vec<String> = Vec::new();
     let read_result = tokio::time::timeout(timeout, async {
@@ -2706,7 +2918,6 @@ pub async fn ws_upgrade_stream(
             raw_sock,
             closed: AtomicBool::new(false),
             closed_token: CancellationToken::new(),
-            buffered_payload: tokio::sync::Mutex::new(None),
             early_data_sent: early_data_applied,
             flow_controlled: false,
             last_frame_activity_ms: AtomicU64::new(now_ms),
@@ -2816,7 +3027,7 @@ pub async fn probe_edge_byte_payload(
                 }
             }
         };
-        WsStream::Tls(tls_stream)
+        WsStream::Tls(Box::new(tls_stream))
     } else {
         WsStream::Plain(tcp)
     };
@@ -3000,7 +3211,7 @@ pub async fn ws_probe_endpoint_detailed(
                 }
             }
         };
-        WsStream::Tls(tls_stream)
+        WsStream::Tls(Box::new(tls_stream))
     } else {
         WsStream::Plain(tcp)
     };
@@ -3065,11 +3276,34 @@ pub async fn ws_connect_happy_eyeballs_split_with_tls(
         addrs,
     );
     let is_mobile = MOBILE_NETWORK.load(Ordering::Relaxed);
-    let max_cands = if is_mobile { 4 } else { 6 };
+    let qos = crate::config::get_battery_qos_level();
+    let max_cands = match qos {
+        2 | 1 => 2,
+        _ if is_mobile => 3,
+        _ => 4,
+    };
     let addrs = &ordered_addrs[..ordered_addrs.len().min(max_cands)];
-    let max_concurrent_he = if is_mobile { 2 } else { 3 };
+    let max_concurrent_he = if qos >= 1 {
+        1
+    } else if is_mobile {
+        2
+    } else {
+        3
+    };
 
     let stagger_delay = compute_happy_eyeballs_delay();
+    let has_sticky_ip = crate::cfproxy::get_cached_winner(host_header)
+        .is_some_and(|w| addrs.first().is_some_and(|first| *first == w));
+    let first_backup_delay = if has_sticky_ip {
+        let min_head = if qos >= 1 {
+            Duration::from_millis(450)
+        } else {
+            Duration::from_millis(250)
+        };
+        stagger_delay.max(min_head)
+    } else {
+        stagger_delay
+    };
     let num_addrs = addrs.len();
 
     let (winner_tx, mut winner_rx) = tokio::sync::mpsc::channel::<(RawWebSocket, SocketAddr)>(1);
@@ -3081,9 +3315,10 @@ pub async fn ws_connect_happy_eyeballs_split_with_tls(
     let deadline = tokio::time::sleep(timeout);
     tokio::pin!(deadline);
 
-    let mut stagger_timer = tokio::time::interval(stagger_delay);
-    // In Tokio, interval ticks immediately on the first call, so consume it for Candidate 0
-    stagger_timer.tick().await;
+    // Give sticky cached IP #0 a deterministic head-start before firing IP #1, while
+    // retaining instant err_rx failover on fast errors.
+    let mut stagger_timer =
+        tokio::time::interval_at(tokio::time::Instant::now() + first_backup_delay, stagger_delay);
 
     let early_data_holder = early_data.map(|d| Arc::new(tokio::sync::Mutex::new(Some(d.to_vec()))));
     let mut next_idx = 0;
@@ -3164,12 +3399,8 @@ pub async fn ws_connect_happy_eyeballs_split_with_tls(
                     },
                 };
 
-                // Free mobile dial permit immediately after TCP SYN-ACK completes.
-                // Subsequent stages (TLS 1.3 handshake and HTTP WebSocket upgrade) are
-                // established payload traffic, not SYN connection attempts. Releasing the permit
-                // here allows concurrent parallel workers to dial without waiting for full WS upgrade.
-                drop(_mobile_dial_permit);
-
+                // Hold mobile dial permit through TCP connect and TLS 1.3 handshake so
+                // parallel candidate/domain races cannot saturate CPU and modem on mobile/QoS.
                 if cancel.is_cancelled() {
                     return Err(WsError::Canceled);
                 }
@@ -3261,11 +3492,13 @@ pub async fn ws_connect_happy_eyeballs_split_with_tls(
                             }
                         }
                     };
-                    WsStream::Tls(tls_stream)
+                    WsStream::Tls(Box::new(tls_stream))
                 } else {
                     set_sock_opts(&stream);
                     WsStream::Plain(stream)
                 };
+
+                drop(_mobile_dial_permit);
 
                 if cancel.is_cancelled() {
                     return Err(WsError::Canceled);
@@ -3534,7 +3767,6 @@ pub async fn ws_connect_happy_eyeballs(
 }
 
 async fn read_line<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -> Result<String, WsError> {
-    use tokio::io::AsyncBufReadExt;
     let mut buf = Vec::with_capacity(128);
     loop {
         let available = reader.fill_buf().await?;

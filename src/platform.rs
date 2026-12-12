@@ -55,6 +55,9 @@ pub fn set_log_callback(callback: Option<LogCallbackFn>, user_data: *mut c_void)
 
 #[cfg(target_os = "android")]
 fn android_log_line(level: LogLevel, line: &str) {
+    if level == LogLevel::Debug && !crate::config::LOG_VERBOSE.load(Ordering::Relaxed) {
+        return;
+    }
     unsafe extern "C" {
         fn __android_log_print(prio: i32, tag: *const i8, fmt: *const i8, ...) -> i32;
     }
@@ -233,17 +236,29 @@ pub(crate) fn default_ip_family_preference() -> &'static str {
 
 /// Returns the default `(min_threads, max_threads)` bounds for the Tokio runtime.
 ///
-/// Mobile SoCs (Android big.LITTLE / iOS) cap worker threads to `2..4` to avoid
-/// waking high-power Prime cores and unnecessary cross-cluster task migrations,
-/// while easily sustaining multi-hundred-Mbps L4/WSS throughput.
+/// Mobile SoCs (Android big.LITTLE / iOS) pin worker threads to `2` efficiency-cluster
+/// threads by default to keep tasks off high-power Big/Prime cores while sustaining
+/// high-throughput L4/WSS traffic via hardware AES.
 pub(crate) fn default_runtime_thread_bounds() -> (usize, usize) {
     #[cfg(any(target_os = "ios", target_os = "android"))]
     {
-        (2, 4)
+        (2, 2)
     }
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     {
         (4, 8)
+    }
+}
+
+/// Returns the default blocking thread pool cap for Tokio (`8` on mobile, `32` on desktop).
+pub(crate) fn default_max_blocking_threads() -> usize {
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        8
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    {
+        32
     }
 }
 

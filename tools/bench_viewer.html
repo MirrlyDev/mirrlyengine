@@ -554,6 +554,104 @@
   .delta-neg { color: var(--crimson); font-family: var(--font-mono); }
   .delta-flat { color: var(--muted); font-family: var(--font-mono); }
 
+  /* Binary A vs B & Energy Survival Comparison */
+  .winner-banner {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 11px 16px;
+    border-bottom: 1px solid var(--border-hair);
+    background: linear-gradient(90deg, rgba(0, 245, 212, 0.055), rgba(179, 136, 255, 0.045));
+  }
+
+  .winner-headline {
+    font-family: var(--font-mono);
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--text);
+  }
+
+  .winner-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .badge-outline {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    padding: 4px 9px;
+    border-radius: 6px;
+    border: 1px solid var(--border-bright);
+    color: var(--text);
+  }
+  .badge-outline.win-a { border-color: rgba(0, 245, 212, 0.6); color: var(--cyan); }
+  .badge-outline.win-b { border-color: rgba(179, 136, 255, 0.6); color: var(--violet); }
+  .badge-outline.win-ok { border-color: rgba(0, 255, 135, 0.55); color: var(--mint); }
+
+  .bin-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    border-bottom: 1px solid var(--border-hair);
+  }
+  @media (max-width: 900px) {
+    .bin-grid { grid-template-columns: 1fr; }
+  }
+  .bin-col {
+    padding: 10px 16px;
+    border-right: 1px solid var(--border-hair);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    line-height: 1.55;
+  }
+  .bin-col:last-child { border-right: none; }
+  .bin-col-title {
+    font-size: 11.5px;
+    font-weight: 700;
+    margin-bottom: 4px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .bin-col-meta {
+    color: var(--muted);
+    word-break: break-all;
+  }
+  .bin-col-meta strong { color: var(--text); font-weight: 600; }
+
+  .energy-charts-top {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    border-top: 1px solid var(--border-hair);
+  }
+  @media (max-width: 960px) {
+    .energy-charts-top { grid-template-columns: 1fr; }
+  }
+  .energy-chart-cell {
+    padding: 12px 16px;
+    border-right: 1px solid var(--border-hair);
+    border-bottom: 1px solid var(--border-hair);
+  }
+  .energy-chart-cell:last-child { border-right: none; }
+  .energy-subhead {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 8px;
+  }
+  .energy-subhead-title {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  .grid-2-no-gap-bottom {
+    margin-bottom: 14px;
+  }
+
   .hidden { display: none; }
 </style>
 </head>
@@ -623,6 +721,60 @@
         <div id="pillarBreakdown" class="hero-breakdown-col"></div>
       </div>
       <div id="kpiGrid" class="kpi-strip"></div>
+    </div>
+
+    <!-- Binary Artifact & A-vs-B Comparison Panel (when binary_meta or B report loaded) -->
+    <div id="binaryComparePanel" class="group-card hidden">
+      <div class="group-head">
+        <h2 id="binaryCompareTitle" class="group-title">Сравнение скомпилированных бинарников · A против B</h2>
+        <span id="binaryCompareNote" class="group-note"></span>
+      </div>
+      <div id="binaryWinnerBanner" class="winner-banner hidden"></div>
+      <div id="binaryMetaGrid" class="bin-grid hidden"></div>
+      <div id="binaryKpiStrip" class="kpi-strip hidden"></div>
+    </div>
+
+    <!-- Energy Efficiency, Thermal QoS & 4-Domain Screen Survival Panel -->
+    <div id="energySurvivalPanel" class="group-card hidden">
+      <div class="group-head">
+        <h2 class="group-title">Энергоэффективность, тепловой бюджет QoS и выживаемость 4 доменов Flowseal</h2>
+        <span id="energySurvivalNote" class="group-note"></span>
+      </div>
+      <div id="energyKpiGrid" class="kpi-strip"></div>
+      <div class="energy-charts-top">
+        <div class="energy-chart-cell">
+          <div class="energy-subhead">
+            <span class="energy-subhead-title">Разложение расхода энергии · мДж по фазам</span>
+            <span class="group-note">ниже лучше</span>
+          </div>
+          <canvas id="energyBreakdownChart" class="chart"></canvas>
+        </div>
+        <div class="energy-chart-cell">
+          <div class="energy-subhead">
+            <span class="energy-subhead-title">Масштабирование Thermal QoS 0 · 1 · 2</span>
+            <span class="group-note">мощность мВт и CPU мс/МБ</span>
+          </div>
+          <canvas id="qosScalingChart" class="chart"></canvas>
+        </div>
+      </div>
+      <div class="energy-chart-cell" style="border-right:none;border-bottom:none">
+        <div class="energy-subhead">
+          <span class="energy-subhead-title">Балансировка и доставка пакетов по 4 доменам Flowseal</span>
+          <span class="group-note">распределение · отказоустойчивость · RTT</span>
+        </div>
+        <canvas id="domainFlowChart" class="chart" style="height:210px"></canvas>
+      </div>
+    </div>
+
+    <!-- Energy A-vs-B Comparison Table Card -->
+    <div id="energyCompareTableWrap" class="group-card hidden">
+      <div class="group-head">
+        <h2 class="group-title">Матрица сравнения энергопрофиля и выживаемости · A против B</h2>
+        <span class="group-note">детальные дельты энергии, модемного хвоста и теплового запаса</span>
+      </div>
+      <div style="overflow-x:auto">
+        <table id="energyCompareTable"></table>
+      </div>
     </div>
 
     <!-- Android Power Telemetry (when present) -->
@@ -785,6 +937,30 @@
     return mA !== mB && (mB === 'gauntlet' || mA === 'gauntlet');
   }
 
+  function isCompareMode() {
+    return Boolean(reportA && reportB && !isComplementarySuiteMode());
+  }
+
+  function getEnergySurvival(rep) {
+    return rep?.energy_survival || null;
+  }
+
+  function deltaPct(a, b) {
+    if (Math.abs(a || 0) <= 1e-9) return 0;
+    return (((b || 0) - a) / Math.abs(a)) * 100.0;
+  }
+
+  function fmtDeltaTag(pct, higherBetter) {
+    if (Math.abs(pct) < 1.0) return `<span class="delta-flat">${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%</span>`;
+    const good = higherBetter ? pct > 0 : pct < 0;
+    const cls = good ? 'delta-pos' : 'delta-neg';
+    return `<span class="${cls}">${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%</span>`;
+  }
+
+  function labelForReport(rep, fallback) {
+    return rep?.platform?.device_label || rep?.binary_meta?.path?.split(/[\\/]/).pop() || fallback;
+  }
+
   function getUnifiedScenarios() {
     const listA = (reportA?.scenarios || []).map((s) => ({ ...s, _suite: reportA.config?.mode || 'full' }));
     if (!isComplementarySuiteMode()) return listA;
@@ -827,7 +1003,14 @@
 
   function loadJsonText(text, slot) {
     try {
-      const parsed = normalizeReport(JSON.parse(text));
+      const raw = JSON.parse(text);
+      if (raw && raw.report_a && raw.report_b) {
+        reportA = normalizeReport(raw.report_a);
+        reportB = normalizeReport(raw.report_b);
+        render();
+        return;
+      }
+      const parsed = normalizeReport(raw);
       if (!parsed || !Array.isArray(parsed.scenarios)) {
         return;
       }
@@ -900,6 +1083,9 @@
       items.push(`<span class="pill"><strong>Ядро:</strong> v${escapeHtml(primary.engine_version)} · schema v${primary.schema_version || 3}</span>`);
       items.push(`<span class="pill"><strong>Профиль:</strong> ${escapeHtml(primary.config?.mode || 'quick')}${stress && stress !== primary ? ' + ' + escapeHtml(stress.config?.mode) : ''} · ${(totalMs / 1000).toFixed(1)} с</span>`);
       items.push(`<span class="pill"><strong>RTT стенда:</strong> ${primary.config?.inject_rtt_ms ?? 0} мс</span>`);
+      if (primary.binary_meta) {
+        items.push(`<span class="pill"><span class="dot-a"></span><strong>A SHA-256:</strong> ${escapeHtml(primary.binary_meta.sha256.slice(0, 12))} · ${escapeHtml(primary.binary_meta.harness_mode)}</span>`);
+      }
       if (primary.hardware_offline_verified || stress?.hardware_offline_verified) {
         items.push(`<span class="pill"><span class="dot-ok"></span><strong>Offline проверен</strong></span>`);
       }
@@ -907,6 +1093,9 @@
     if (reportB && !isComplementarySuiteMode()) {
       const p = reportB.platform || {};
       items.push(`<span class="pill"><span class="dot-b"></span><strong>B:</strong> ${escapeHtml(p.device_label || p.os)} · ${escapeHtml(p.arch)} · ${p.worker_threads || '?'} thr</span>`);
+      if (reportB.binary_meta) {
+        items.push(`<span class="pill"><span class="dot-b"></span><strong>B SHA-256:</strong> ${escapeHtml(reportB.binary_meta.sha256.slice(0, 12))} · ${escapeHtml(reportB.binary_meta.harness_mode)}</span>`);
+      }
     }
     $('metaStrip').innerHTML = items.join('');
     $('clearBBtn').classList.toggle('hidden', !reportB);
@@ -970,7 +1159,9 @@
       verdictLines.push(`Аудит: ${passCount}/${diags.length} PASS · ${warnCount} WARN · ${failCount} FAIL`);
     }
     if (reportB && !isComplementarySuiteMode()) {
-      verdictLines.push(`Сравнение B: ${Math.round(reportB.summary?.score || 0)} баллов`);
+      const sB = reportB.summary || {};
+      const dScore = deltaPct(a.score || 0, sB.score || 0);
+      verdictLines.push(`Кандидат B: ${Math.round(sB.score || 0)} баллов · ${dScore >= 0 ? '+' : ''}${dScore.toFixed(1)}% к A`);
     }
     $('heroVerdictSub').innerHTML = verdictLines.map(escapeHtml).join('<br/>');
     $('scoreFormulaNote').textContent = 'Максимум шкалы 1060 · поток 450 + чат 220 + задержка 160 + стабильность 110 + крипто 120';
@@ -995,13 +1186,40 @@
     const offlineWu = stressSummary.offline_wakeups_per_sec || a.offline_wakeups_per_sec || 0;
     const offlineBlocked = getUnifiedScenarios().find((s) => s.id === 'offline_battery')?.pool_hits || 0;
 
+    const cmp = isCompareMode();
+    const bSum = cmp ? (reportB.summary || {}) : null;
+
     const kpis = [
-      { label: 'Медиапоток', val: `${fmt(a.sustained_mbps, 1)} Mbps`, sub: `Пик ${fmt(a.peak_mbps, 1)} Mbps` },
-      { label: 'Чат RPC', val: `${fmt(a.chat_rps, 0)} rps`, sub: `Медиана p50 ${fmt(a.p50_ms, 2)} мс` },
-      { label: 'Хвост p99', val: `${fmt(a.p99_ms, 2)} мс`, sub: `p95 ${fmt(a.p95_ms, 2)} мс` },
-      { label: 'CPU на 1 МБ', val: `${fmt(a.cpu_ms_per_mb, 2)} мс`, sub: `Ср. загрузка ${fmt(a.avg_engine_cpu_pct, 1)}%` },
-      { label: 'Память и утечки', val: `${fmt(maxRss, 1)} МБ`, sub: `+${fmt(maxDeltaRss, 1)} МБ · зомби ${zombies}` },
-      { label: 'Отказы и выход', val: `${fmt(ttr, 1)} мс`, sub: `${fmt(offlineWu, 1)} wu/с · отбито ${offlineBlocked} · сбои ${primaryErrors}` }
+      {
+        label: 'Медиапоток',
+        val: `${fmt(a.sustained_mbps, 1)} Mbps`,
+        sub: cmp ? `B: ${fmt(bSum.sustained_mbps, 1)} Mbps · ${deltaPct(a.sustained_mbps, bSum.sustained_mbps).toFixed(1)}%` : `Пик ${fmt(a.peak_mbps, 1)} Mbps`
+      },
+      {
+        label: 'Чат RPC',
+        val: `${fmt(a.chat_rps, 0)} rps`,
+        sub: cmp ? `B: ${fmt(bSum.chat_rps, 0)} rps · ${deltaPct(a.chat_rps, bSum.chat_rps).toFixed(1)}%` : `Медиана p50 ${fmt(a.p50_ms, 2)} мс`
+      },
+      {
+        label: 'Хвост p99',
+        val: `${fmt(a.p99_ms, 2)} мс`,
+        sub: cmp ? `B: ${fmt(bSum.p99_ms, 2)} мс · ${deltaPct(a.p99_ms, bSum.p99_ms).toFixed(1)}%` : `p95 ${fmt(a.p95_ms, 2)} мс`
+      },
+      {
+        label: 'CPU на 1 МБ',
+        val: `${fmt(a.cpu_ms_per_mb, 2)} мс`,
+        sub: cmp ? `B: ${fmt(bSum.cpu_ms_per_mb, 2)} мс · ${deltaPct(a.cpu_ms_per_mb, bSum.cpu_ms_per_mb).toFixed(1)}%` : `Ср. загрузка ${fmt(a.avg_engine_cpu_pct, 1)}%`
+      },
+      {
+        label: 'Память и утечки',
+        val: `${fmt(maxRss, 1)} МБ`,
+        sub: cmp ? `B RSS ${fmt(bSum.peak_rss_mb, 1)} МБ · зомби ${bSum.zombie_sockets_total || 0}` : `+${fmt(maxDeltaRss, 1)} МБ · зомби ${zombies}`
+      },
+      {
+        label: 'Отказы и выход',
+        val: `${fmt(ttr, 1)} мс`,
+        sub: cmp ? `B TTR ${fmt(bSum.recovery_ttr_ms, 1)} мс · сбои ${primaryErrors}/${bSum.total_errors || 0}` : `${fmt(offlineWu, 1)} wu/с · отбито ${offlineBlocked} · сбои ${primaryErrors}`
+      }
     ];
 
     $('kpiGrid').innerHTML = kpis.map((k) => `
@@ -1011,6 +1229,504 @@
         <div class="kpi-sub">${escapeHtml(k.sub)}</div>
       </div>
     `).join('');
+  }
+
+  function renderBinaryCompare() {
+    const cmp = isCompareMode();
+    const hasMeta = Boolean(reportA?.binary_meta || reportB?.binary_meta);
+    $('binaryComparePanel').classList.toggle('hidden', !cmp && !hasMeta);
+    if (!cmp && !hasMeta) return;
+
+    const lblA = labelForReport(reportA, 'Бинарник A');
+    const lblB = reportB ? labelForReport(reportB, 'Бинарник B') : '';
+    $('binaryCompareTitle').textContent = cmp
+      ? `Сравнение скомпилированных бинарников · ${lblA} против ${lblB}`
+      : `Паспорт скомпилированного бинарника · ${lblA}`;
+    $('binaryCompareNote').textContent = cmp
+      ? 'A бирюзовый · B фиолетовый · изолированные процессы ОС'
+      : 'изолированный процесс проверки C-FFI';
+
+    const bannerEl = $('binaryWinnerBanner');
+    if (cmp) {
+      bannerEl.classList.remove('hidden');
+      const sA = reportA.summary || {};
+      const sB = reportB.summary || {};
+      const eA = getEnergySurvival(reportA);
+      const eB = getEnergySurvival(reportB);
+
+      const overallWin = sB.score > sA.score ? lblB : (sA.score > sB.score ? lblA : 'Паритет');
+      const overallCls = sB.score > sA.score ? 'win-b' : (sA.score > sB.score ? 'win-a' : 'win-ok');
+      const sPts = (sB.score || 0) - (sA.score || 0);
+      const badges = [
+        `<span class="badge-outline ${overallCls}">Лидер стенда: ${escapeHtml(overallWin)} · ${sA.score} против ${sB.score} (${sPts >= 0 ? '+' : ''}${sPts} б.)</span>`
+      ];
+
+      if (eA && eB) {
+        const energyWin = eB.energy_mj_per_mb < eA.energy_mj_per_mb ? lblB : (eA.energy_mj_per_mb < eB.energy_mj_per_mb ? lblA : 'Паритет');
+        const eCls = eB.energy_mj_per_mb < eA.energy_mj_per_mb ? 'win-b' : (eA.energy_mj_per_mb < eB.energy_mj_per_mb ? 'win-a' : 'win-ok');
+        const eDelta = deltaPct(eA.energy_mj_per_mb, eB.energy_mj_per_mb);
+        const ePts = (eB.energy_score || 0) - (eA.energy_score || 0);
+        badges.push(`<span class="badge-outline ${eCls}">Лидер энергии: ${escapeHtml(energyWin)} · мДж/МБ ${eDelta >= 0 ? '+' : ''}${eDelta.toFixed(1)}% · ${ePts >= 0 ? '+' : ''}${ePts} б.</span>`);
+      }
+
+      const cpuWin = sB.cpu_ms_per_mb < sA.cpu_ms_per_mb ? lblB : lblA;
+      const cpuCls = sB.cpu_ms_per_mb < sA.cpu_ms_per_mb ? 'win-b' : 'win-a';
+      const cDelta = deltaPct(sA.cpu_ms_per_mb, sB.cpu_ms_per_mb);
+      badges.push(`<span class="badge-outline ${cpuCls}">CPU на 1 МБ: ${escapeHtml(cpuWin)} · ${fmt(sA.cpu_ms_per_mb, 2)} против ${fmt(sB.cpu_ms_per_mb, 2)} мс (${cDelta >= 0 ? '+' : ''}${cDelta.toFixed(1)}%)</span>`);
+
+      bannerEl.innerHTML = `
+        <div class="winner-headline">Вердикт дуэли сборок</div>
+        <div class="winner-badges">${badges.join('')}</div>
+      `;
+    } else {
+      bannerEl.classList.add('hidden');
+    }
+
+    const metaGrid = $('binaryMetaGrid');
+    const cols = [];
+    const buildMetaCol = (rep, dotCls, slotName) => {
+      if (!rep) return '';
+      const m = rep.binary_meta;
+      const pm = rep.process_metrics;
+      const lines = [];
+      if (m) {
+        lines.push(`<div>Файл: <strong>${escapeHtml(m.path)}</strong></div>`);
+        lines.push(`<div>SHA-256: <strong>${escapeHtml(m.sha256.slice(0, 24))}…</strong></div>`);
+        lines.push(`<div>Режим стенда: <strong>${escapeHtml(m.harness_mode)}</strong> · экспортов C-FFI: <strong>${m.exported_cffi_count}</strong></div>`);
+      } else {
+        lines.push(`<div>Источник: <strong>встроенный профиль mirrlyengine</strong></div>`);
+      }
+      if (pm) {
+        lines.push(`<div>OS CPU: <strong>${fmt(pm.os_cpu_total_ms, 1)} мс</strong> · user ${fmt(pm.os_cpu_user_ms, 1)} · kernel ${fmt(pm.os_cpu_kernel_ms, 1)} · Peak RSS: <strong>${fmt(pm.peak_rss_mb, 1)} МБ</strong></div>`);
+        lines.push(`<div>Переключения контекста ОС: <strong>${pm.voluntary_ctxt_switches}</strong> добр. · <strong>${pm.nonvoluntary_ctxt_switches}</strong> вытесн.</div>`);
+      } else {
+        lines.push(`<div>OS RSS пик: <strong>${fmt(rep.summary?.peak_rss_mb, 1)} МБ</strong> · поток ${rep.platform?.worker_threads || '?'}</div>`);
+      }
+      const hw = rep.device_hardware;
+      if (hw) {
+        lines.push(`<div>Датчики телефона: SoC <strong>${fmt(hw.soc_temp_start_c, 1)}->${fmt(hw.soc_temp_end_c, 1)}C</strong> (${hw.soc_temp_delta_c >= 0 ? '+' : ''}${fmt(hw.soc_temp_delta_c, 2)}C) · Модем ${hw.modem_temp_delta_c >= 0 ? '+' : ''}${fmt(hw.modem_temp_delta_c, 2)}C · Бат ${fmt(hw.battery_temp_end_c, 1)}C (${hw.battery_level_pct}%)</div>`);
+      }
+      return `
+        <div class="bin-col">
+          <div class="bin-col-title"><span class="${dotCls}"></span><span>${escapeHtml(slotName)}</span></div>
+          <div class="bin-col-meta">${lines.join('')}</div>
+        </div>
+      `;
+    };
+    if (reportA) cols.push(buildMetaCol(reportA, 'dot-a', `A · ${lblA}`));
+    if (cmp && reportB) cols.push(buildMetaCol(reportB, 'dot-b', `B · ${lblB}`));
+    metaGrid.classList.toggle('hidden', cols.length === 0);
+    metaGrid.innerHTML = cols.join('');
+
+    const bStrip = $('binaryKpiStrip');
+    if (cmp) {
+      bStrip.classList.remove('hidden');
+      const sA = reportA.summary || {};
+      const sB = reportB.summary || {};
+      const pA = reportA.process_metrics;
+      const pB = reportB.process_metrics;
+      const cells = [
+        { label: 'Индекс стенда', val: `${sA.score} vs ${sB.score}`, sub: fmtDeltaTag(deltaPct(sA.score, sB.score), true) + ' разница B к A' },
+        { label: 'Поток Mbps', val: `${fmt(sA.sustained_mbps, 1)} vs ${fmt(sB.sustained_mbps, 1)}`, sub: fmtDeltaTag(deltaPct(sA.sustained_mbps, sB.sustained_mbps), true) + ' медиапоток' },
+        { label: 'Чат RPS', val: `${fmt(sA.chat_rps, 0)} vs ${fmt(sB.chat_rps, 0)}`, sub: fmtDeltaTag(deltaPct(sA.chat_rps, sB.chat_rps), true) + ' мелкий RPC' },
+        { label: 'Задержка p99', val: `${fmt(sA.p99_ms, 2)} vs ${fmt(sB.p99_ms, 2)} мс`, sub: fmtDeltaTag(deltaPct(sA.p99_ms, sB.p99_ms), false) + ' хвост латентности' },
+        { label: 'CPU мс / МБ', val: `${fmt(sA.cpu_ms_per_mb, 2)} vs ${fmt(sB.cpu_ms_per_mb, 2)}`, sub: fmtDeltaTag(deltaPct(sA.cpu_ms_per_mb, sB.cpu_ms_per_mb), false) + ' стоимость 1 МБ' },
+        {
+          label: 'OS CPU и RSS',
+          val: pA && pB ? `${fmt(pA.os_cpu_total_ms, 0)} vs ${fmt(pB.os_cpu_total_ms, 0)} мс` : `${fmt(sA.peak_rss_mb, 1)} vs ${fmt(sB.peak_rss_mb, 1)} МБ`,
+          sub: fmtDeltaTag(deltaPct(sA.peak_rss_mb, sB.peak_rss_mb), false) + ' пик RSS памяти'
+        }
+      ];
+      bStrip.innerHTML = cells.map((c) => `
+        <div class="kpi-cell">
+          <div class="kpi-label">${escapeHtml(c.label)}</div>
+          <div class="kpi-val" style="font-size:15.5px">${escapeHtml(c.val)}</div>
+          <div class="kpi-sub">${c.sub}</div>
+        </div>
+      `).join('');
+    } else {
+      bStrip.classList.add('hidden');
+    }
+  }
+
+  function renderEnergySurvival() {
+    const primary = getPrimaryReport();
+    const stress = getStressReport();
+    const esA = getEnergySurvival(primary) || getEnergySurvival(stress);
+    const esB = isCompareMode() ? getEnergySurvival(reportB) : null;
+    $('energySurvivalPanel').classList.toggle('hidden', !esA && !esB);
+    if (!esA && !esB) return;
+
+    const base = esA || esB;
+    const lblA = labelForReport(primary || reportA, 'A');
+    const lblB = reportB ? labelForReport(reportB, 'B') : 'B';
+
+    if (esA && esB) {
+      $('energySurvivalNote').textContent = `Energy ${esA.energy_score}/1000 против ${esB.energy_score}/1000 · Survival ${esA.survival_score}/1000 против ${esB.survival_score}/1000`;
+    } else {
+      $('energySurvivalNote').textContent = `Energy Score ${base.energy_score}/1000 · Survival Score ${base.survival_score}/1000 · 4 домена Flowseal`;
+    }
+
+    const kpis = [
+      {
+        label: 'Индекс энергии',
+        val: esA && esB ? `${esA.energy_score} против ${esB.energy_score}` : `${base.energy_score} / 1000`,
+        sub: esA && esB
+          ? fmtDeltaTag(deltaPct(esA.energy_score, esB.energy_score), true) + ` · Выживание ${esA.survival_score}/${esB.survival_score}`
+          : `Выживаемость ${base.survival_score} / 1000`
+      },
+      {
+        label: 'Цена 1 МБ мДж',
+        val: esA && esB ? `${fmt(esA.energy_mj_per_mb, 2)} против ${fmt(esB.energy_mj_per_mb, 2)}` : `${fmt(base.energy_mj_per_mb, 2)} мДж/МБ`,
+        sub: esA && esB
+          ? fmtDeltaTag(deltaPct(esA.energy_mj_per_mb, esB.energy_mj_per_mb), false) + ` · ${fmt(esA.est_mah_per_100mb, 2)}/${fmt(esB.est_mah_per_100mb, 2)} mAh/100MB`
+          : `Расход ${fmt(base.est_mah_per_100mb, 2)} mAh на 100 МБ`
+      },
+      {
+        label: 'Сон и будильники',
+        val: esA && esB ? `${fmt(esA.idle_sleep_power_mw, 1)} против ${fmt(esB.idle_sleep_power_mw, 1)} мВт` : `${fmt(base.idle_sleep_power_mw, 1)} мВт`,
+        sub: esA && esB
+          ? fmtDeltaTag(deltaPct(esA.idle_sleep_power_mw, esB.idle_sleep_power_mw), false) + ` · ${fmt(esA.sleep_wakeups_per_sec, 2)}/${fmt(esB.sleep_wakeups_per_sec, 2)} wu/с`
+          : `${fmt(base.sleep_wakeups_per_sec, 2)} wu/с · CPU сна ${fmt(base.sleep_cpu_pct, 2)}%`
+      },
+      {
+        label: 'Доставка 4 доменов',
+        val: esA && esB ? `${fmt(esA.packet_delivery_pct, 2)}% · ${fmt(esB.packet_delivery_pct, 2)}%` : `${fmt(base.packet_delivery_pct, 2)}%`,
+        sub: esA && esB
+          ? `Баланс ${fmt(esA.flowseal_4domain_balance_pct, 0)}% / ${fmt(esB.flowseal_4domain_balance_pct, 0)}% · сбросы ${esA.packets_dropped}/${esB.packets_dropped}`
+          : `${base.packets_verified}/${base.packets_sent} проверено · баланс ${fmt(base.flowseal_4domain_balance_pct, 1)}%`
+      },
+      {
+        label: 'Выживаемость Screen ON',
+        val: esA && esB ? `${fmt(esA.screen_wake_survival_pct, 1)}% · ${fmt(esB.screen_wake_survival_pct, 1)}%` : `${fmt(base.screen_wake_survival_pct, 1)}%`,
+        sub: esA && esB
+          ? `Wake p99 ${fmt(esA.wake_first_byte_p99_ms, 1)}/${fmt(esB.wake_first_byte_p99_ms, 1)} мс · зомби ${esA.zombie_sockets_caught}/${esB.zombie_sockets_caught}`
+          : `Wake p50 ${fmt(base.wake_first_byte_p50_ms, 1)} · p99 ${fmt(base.wake_first_byte_p99_ms, 1)} мс · зомби ${base.zombie_sockets_caught}`
+      },
+      {
+        label: 'Эффект Thermal QoS',
+        val: esA && esB ? `${fmt(esA.qos_power_reduction_pct, 1)}% · ${fmt(esB.qos_power_reduction_pct, 1)}%` : `${fmt(base.qos_power_reduction_pct, 1)}% Вт`,
+        sub: esA && esB
+          ? `CPU сжатие ${fmt(esA.qos_cpu_reduction_pct, 1)}%/${fmt(esB.qos_cpu_reduction_pct, 1)}% · запас ${esA.thermal_headroom_score}/${esB.thermal_headroom_score}`
+          : `CPU -${fmt(base.qos_cpu_reduction_pct, 1)}% при QoS 2 · запас ${base.thermal_headroom_score}/100`
+      }
+    ];
+
+    $('energyKpiGrid').innerHTML = kpis.map((k) => `
+      <div class="kpi-cell">
+        <div class="kpi-label">${escapeHtml(k.label)}</div>
+        <div class="kpi-val" style="font-size:15.5px">${escapeHtml(k.val)}</div>
+        <div class="kpi-sub">${k.sub}</div>
+      </div>
+    `).join('');
+
+    drawEnergyBreakdownChart(esA, esB, lblA, lblB);
+    drawQosScalingChart(esA, esB, lblA, lblB);
+    drawDomainFlowChart(esA, esB, lblA, lblB);
+
+    const wrap = $('energyCompareTableWrap');
+    if (esA && esB) {
+      wrap.classList.remove('hidden');
+      const rowsDef = [
+        { name: 'Индекс стенда · общий балл (из 1060)', a: reportA.summary?.score || 0, b: reportB.summary?.score || 0, d: 0, higher: true, unit: ' б.' },
+        { name: 'Индекс энергоэффективности · из 1000', a: esA.energy_score, b: esB.energy_score, d: 0, higher: true, unit: ' б.' },
+        { name: 'Индекс выживаемости и доставки · из 1000', a: esA.survival_score, b: esB.survival_score, d: 0, higher: true, unit: ' б.' },
+        { name: 'Удельная энергия трафика мДж/МБ', a: esA.energy_mj_per_mb, b: esB.energy_mj_per_mb, d: 2, higher: false, unit: ' мДж' },
+        { name: 'Расход батареи на 100 МБ', a: esA.est_mah_per_100mb, b: esB.est_mah_per_100mb, d: 2, higher: false, unit: ' mAh' },
+        { name: 'Энергия 1000 RPC сообщений', a: esA.energy_mj_per_1k_rpc, b: esB.energy_mj_per_1k_rpc, d: 2, higher: false, unit: ' мДж' },
+        { name: 'Активная мощность под потоком', a: esA.active_power_mw, b: esB.active_power_mw, d: 0, higher: false, unit: ' мВт' },
+        { name: 'Мощность в режиме сна · Screen OFF', a: esA.idle_sleep_power_mw, b: esB.idle_sleep_power_mw, d: 1, higher: false, unit: ' мВт' },
+        { name: 'Пробуждения таймеров в покое', a: esA.sleep_wakeups_per_sec, b: esB.sleep_wakeups_per_sec, d: 2, higher: false, unit: ' wu/с' },
+        { name: 'Доставка пакетов 4 доменов Flowseal', a: esA.packet_delivery_pct, b: esB.packet_delivery_pct, d: 2, higher: true, unit: '%' },
+        { name: 'Баланс распределения Flowseal', a: esA.flowseal_4domain_balance_pct, b: esB.flowseal_4domain_balance_pct, d: 1, higher: true, unit: '%' },
+        { name: 'Выживаемость Screen OFF -> Screen ON', a: esA.screen_wake_survival_pct, b: esB.screen_wake_survival_pct, d: 1, higher: true, unit: '%' },
+        { name: 'Задержка первого байта Wake TTR p99', a: esA.wake_first_byte_p99_ms, b: esB.wake_first_byte_p99_ms, d: 2, higher: false, unit: ' мс' },
+        { name: 'Устойчивый поток (Sustained)', a: reportA.summary?.sustained_mbps || 0, b: reportB.summary?.sustained_mbps || 0, d: 1, higher: true, unit: ' Mbps' },
+        { name: 'Чат RPC/с', a: reportA.summary?.chat_rps || 0, b: reportB.summary?.chat_rps || 0, d: 0, higher: true, unit: ' rps' },
+        { name: 'Задержка прокси p99', a: reportA.summary?.p99_ms || 0, b: reportB.summary?.p99_ms || 0, d: 2, higher: false, unit: ' мс' },
+        { name: 'Цена CPU на 1 МБ трафика', a: reportA.summary?.cpu_ms_per_mb || 0, b: reportB.summary?.cpu_ms_per_mb || 0, d: 2, higher: false, unit: ' мс' },
+        { name: 'Экономия CPU от Adaptive QoS 0 -> 2', a: esA.qos_cpu_reduction_pct, b: esB.qos_cpu_reduction_pct, d: 1, higher: true, unit: '%' },
+        { name: 'Экономия мощности от QoS 0 -> 2', a: esA.qos_power_reduction_pct, b: esB.qos_power_reduction_pct, d: 1, higher: true, unit: '%' },
+        { name: 'Термальный запас прочности', a: esA.thermal_headroom_score, b: esB.thermal_headroom_score, d: 0, higher: true, unit: ' / 100' },
+        { name: 'Индекс тепловой нагрузки', a: esA.thermal_heat_index ?? 0, b: esB.thermal_heat_index ?? 0, d: 1, higher: false, unit: '' },
+        { name: 'Модемный RRC-хвост в покое', a: esA.modem_radio_tail_mw ?? 0, b: esB.modem_radio_tail_mw ?? 0, d: 2, higher: false, unit: ' мВт' },
+        { name: 'Авто-QoS при 42.5 C', a: esA.autonomous_qos_level_at_42c ?? 0, b: esB.autonomous_qos_level_at_42c ?? 0, d: 0, higher: true, unit: ' ур.' }
+      ];
+      const pmA = reportA.process_metrics;
+      const pmB = reportB.process_metrics;
+      if (pmA && pmB) {
+        rowsDef.push({ name: 'Суммарный OS CPU процесса', a: pmA.os_cpu_total_ms || 0, b: pmB.os_cpu_total_ms || 0, d: 1, higher: false, unit: ' мс' });
+        rowsDef.push({ name: 'OS Kernel CPU (сисколлы ядра)', a: pmA.os_cpu_kernel_ms || 0, b: pmB.os_cpu_kernel_ms || 0, d: 1, higher: false, unit: ' мс' });
+        rowsDef.push({ name: 'OS User CPU (пользовательский код)', a: pmA.os_cpu_user_ms || 0, b: pmB.os_cpu_user_ms || 0, d: 1, higher: false, unit: ' мс' });
+        const ctA = (pmA.voluntary_ctxt_switches || 0) + (pmA.nonvoluntary_ctxt_switches || 0);
+        const ctB = (pmB.voluntary_ctxt_switches || 0) + (pmB.nonvoluntary_ctxt_switches || 0);
+        if (ctA > 0 || ctB > 0) {
+          rowsDef.push({ name: 'Переключений контекста ОС (всего)', a: ctA, b: ctB, d: 0, higher: false, unit: '' });
+          rowsDef.push({ name: 'Вытеснения планировщиком (nonvoluntary)', a: pmA.nonvoluntary_ctxt_switches || 0, b: pmB.nonvoluntary_ctxt_switches || 0, d: 0, higher: false, unit: '' });
+        }
+      }
+      const hwA = reportA.device_hardware;
+      const hwB = reportB.device_hardware;
+      if (hwA && hwB) {
+        rowsDef.push({ name: 'Телефон: нагрев SoC CPU (Delta C)', a: hwA.soc_temp_delta_c || 0, b: hwB.soc_temp_delta_c || 0, d: 2, higher: false, unit: ' C' });
+        rowsDef.push({ name: 'Телефон: нагрев модема (Delta C)', a: hwA.modem_temp_delta_c || 0, b: hwB.modem_temp_delta_c || 0, d: 2, higher: false, unit: ' C' });
+        rowsDef.push({ name: 'Телефон: нагрев PMIC (Delta C)', a: hwA.pmic_temp_delta_c || 0, b: hwB.pmic_temp_delta_c || 0, d: 2, higher: false, unit: ' C' });
+      }
+      if ((esA.crypto_cpu_ns_per_kb || 0) > 0 || (esB.crypto_cpu_ns_per_kb || 0) > 0) {
+        rowsDef.push({ name: 'Крипто AES-CTR нс/КБ', a: esA.crypto_cpu_ns_per_kb || 0, b: esB.crypto_cpu_ns_per_kb || 0, d: 1, higher: false, unit: ' нс' });
+      }
+      if ((esA.ctx_switches_per_sec || 0) > 0 || (esB.ctx_switches_per_sec || 0) > 0) {
+        rowsDef.push({ name: 'Пробуждений / переключений в сек', a: esA.ctx_switches_per_sec || 0, b: esB.ctx_switches_per_sec || 0, d: 1, higher: false, unit: ' /с' });
+      }
+      $('energyCompareTable').innerHTML = `
+        <thead><tr>
+          <th>Метрика энергопотребления и выживаемости</th>
+          <th class="num" style="color:#00f5d4">A · ${escapeHtml(lblA)}</th>
+          <th class="num" style="color:#b388ff">B · ${escapeHtml(lblB)}</th>
+          <th class="num">Разница B к A</th>
+          <th class="num">Лидер</th>
+        </tr></thead>
+        <tbody>${rowsDef.map((r) => {
+          const pct = deltaPct(r.a, r.b);
+          const same = Math.abs(r.a - r.b) < 1e-6;
+          const bWins = !same && (r.higher ? r.b > r.a : r.b < r.a);
+          const winTag = same
+            ? '<span class="delta-flat">Паритет</span>'
+            : (bWins ? '<span style="color:#b388ff">B</span>' : '<span style="color:#00f5d4">A</span>');
+          return `<tr>
+            <td><strong>${escapeHtml(r.name)}</strong></td>
+            <td class="num">${fmt(r.a, r.d)}${r.unit}</td>
+            <td class="num">${fmt(r.b, r.d)}${r.unit}</td>
+            <td class="num">${fmtDeltaTag(pct, r.higher)}</td>
+            <td class="num">${winTag}</td>
+          </tr>`;
+        }).join('')}</tbody>
+      `;
+    } else {
+      wrap.classList.add('hidden');
+    }
+  }
+
+  function drawEnergyBreakdownChart(esA, esB, lblA, lblB) {
+    const { ctx, w, h } = setupCanvas($('energyBreakdownChart'));
+    ctx.clearRect(0, 0, w, h);
+    const base = esA || esB;
+    const cats = [
+      { label: 'Crypto и IO', fn: (e) => e.energy_breakdown?.active_crypto_io_mj || 0 },
+      { label: 'Пробуждения', fn: (e) => e.energy_breakdown?.wakeup_overhead_mj || 0 },
+      { label: 'Хэндшейки TLS', fn: (e) => e.energy_breakdown?.handshake_churn_mj || 0 },
+      { label: 'Фон и сон', fn: (e) => e.energy_breakdown?.idle_sleep_mj || 0 },
+      { label: 'Итого мДж', fn: (e) => e.energy_breakdown?.total_mj || 0 }
+    ];
+    const pad = { l: 122, r: 96, t: 14, b: 24 };
+    const pw = w - pad.l - pad.r;
+    const ph = h - pad.t - pad.b;
+    const vals = [];
+    cats.forEach((c) => {
+      if (esA) vals.push(c.fn(esA));
+      if (esB) vals.push(c.fn(esB));
+    });
+    const maxV = Math.max(10, ...vals) * 1.1;
+    const dual = Boolean(esA && esB);
+    const rowH = ph / cats.length;
+    const barH = dual ? Math.min(9, (rowH - 12) / 2) : Math.min(14, rowH - 12);
+
+    ctx.font = '10.5px ui-monospace, Consolas, monospace';
+    cats.forEach((c, i) => {
+      const yTop = pad.t + i * rowH + (rowH - (dual ? barH * 2 + 3 : barH)) / 2;
+      ctx.fillStyle = '#ffffff';
+      ctx.textAlign = 'right';
+      ctx.fillText(c.label, pad.l - 10, yTop + (dual ? barH + 3 : barH / 2 + 3));
+
+      const vA = esA ? c.fn(esA) : 0;
+      const vB = esB ? c.fn(esB) : 0;
+      if (esA) {
+        const bwA = Math.max(2, (vA / maxV) * pw);
+        ctx.fillStyle = 'rgba(255,255,255,0.05)';
+        ctx.fillRect(pad.l, yTop, pw, barH);
+        ctx.fillStyle = i === cats.length - 1 ? '#00ff87' : '#00f5d4';
+        ctx.fillRect(pad.l, yTop, bwA, barH);
+      }
+      if (esB) {
+        const yB = esA ? yTop + barH + 3 : yTop;
+        const bwB = Math.max(2, (vB / maxV) * pw);
+        ctx.fillStyle = 'rgba(255,255,255,0.05)';
+        ctx.fillRect(pad.l, yB, pw, barH);
+        ctx.fillStyle = '#b388ff';
+        ctx.fillRect(pad.l, yB, bwB, barH);
+      }
+      ctx.fillStyle = '#888894';
+      ctx.textAlign = 'left';
+      const txt = dual ? `${fmt(vA, 0)} / ${fmt(vB, 0)}` : `${fmt(esA ? vA : vB, 1)} мДж`;
+      ctx.fillText(txt, pad.l + pw + 8, yTop + (dual ? barH + 3 : barH / 2 + 3));
+    });
+
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#00f5d4';
+    ctx.fillText(`A ${lblA.slice(0, 18)}`, pad.l, h - 4);
+    if (dual) {
+      ctx.fillStyle = '#b388ff';
+      ctx.fillText(`B ${lblB.slice(0, 18)}`, pad.l + 150, h - 4);
+    }
+  }
+
+  function drawQosScalingChart(esA, esB, lblA, lblB) {
+    const { ctx, w, h } = setupCanvas($('qosScalingChart'));
+    ctx.clearRect(0, 0, w, h);
+    const tA = (esA?.qos_tiers || []).slice().sort((x, y) => x.qos_level - y.qos_level);
+    const tB = (esB?.qos_tiers || []).slice().sort((x, y) => x.qos_level - y.qos_level);
+    const tiers = tA.length ? tA : tB;
+    if (!tiers.length) return;
+
+    const pad = { l: 54, r: 52, t: 18, b: 30 };
+    const pw = w - pad.l - pad.r;
+    const ph = h - pad.t - pad.b;
+    const maxPw = Math.max(100, ...tA.map((q) => q.est_power_mw), ...tB.map((q) => q.est_power_mw)) * 1.15;
+    const maxCpuMb = Math.max(1, ...tA.map((q) => q.cpu_ms_per_mb), ...tB.map((q) => q.cpu_ms_per_mb)) * 1.2;
+
+    ctx.strokeStyle = 'rgba(255,255,255,0.06)';
+    ctx.fillStyle = '#888894';
+    ctx.font = '10.5px ui-monospace, Consolas, monospace';
+    for (let i = 0; i <= 4; i++) {
+      const y = pad.t + (ph * i) / 4;
+      ctx.beginPath();
+      ctx.moveTo(pad.l, y);
+      ctx.lineTo(pad.l + pw, y);
+      ctx.stroke();
+      ctx.textAlign = 'right';
+      ctx.fillText(fmt(maxPw * (1 - i / 4), 0) + 'mW', pad.l - 6, y + 4);
+      ctx.textAlign = 'left';
+      ctx.fillText(fmt(maxCpuMb * (1 - i / 4), 2), pad.l + pw + 6, y + 4);
+    }
+
+    const colW = pw / tiers.length;
+    const dual = Boolean(tA.length && tB.length);
+    tiers.forEach((q, idx) => {
+      const qA = tA[idx];
+      const qB = tB[idx];
+      const cx = pad.l + colW * idx + colW / 2;
+      const bw = dual ? Math.min(34, colW * 0.28) : Math.min(48, colW * 0.42);
+      if (qA) {
+        const bh = Math.max(4, (qA.est_power_mw / maxPw) * ph);
+        const x = dual ? cx - bw - 3 : cx - bw / 2;
+        ctx.fillStyle = 'rgba(0, 245, 212, 0.78)';
+        ctx.fillRect(x, pad.t + ph - bh, bw, bh);
+        ctx.fillStyle = '#ffffff';
+        ctx.textAlign = 'center';
+        ctx.fillText(`${fmt(qA.est_power_mw, 0)}`, x + bw / 2, pad.t + ph - bh - 5);
+      }
+      if (qB) {
+        const bh = Math.max(4, (qB.est_power_mw / maxPw) * ph);
+        const x = tA.length ? cx + 3 : cx - bw / 2;
+        ctx.fillStyle = 'rgba(179, 136, 255, 0.78)';
+        ctx.fillRect(x, pad.t + ph - bh, bw, bh);
+        ctx.fillStyle = '#b388ff';
+        ctx.textAlign = 'center';
+        ctx.fillText(`${fmt(qB.est_power_mw, 0)}`, x + bw / 2, pad.t + ph - bh - 5);
+      }
+      ctx.fillStyle = '#ffffff';
+      ctx.textAlign = 'center';
+      const rawLbl = String(q.label || '').replace(/^QoS\s*\d+\s*·\s*/i, '');
+      const parenMatch = rawLbl.match(/\(([^)]+)\)/);
+      const compactSub = (parenMatch ? parenMatch[1] : rawLbl).replace(/\s*\/\s*/g, ' · ').slice(0, 22);
+      ctx.fillText(`QoS ${q.qos_level} · ${compactSub}`, cx, pad.t + ph + 14);
+    });
+
+    const plotCpuLine = (arr, color) => {
+      if (arr.length < 2) return;
+      ctx.save();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      arr.forEach((q, idx) => {
+        const cx = pad.l + colW * idx + colW / 2;
+        const y = pad.t + ph - (q.cpu_ms_per_mb / maxCpuMb) * ph;
+        if (idx === 0) ctx.moveTo(cx, y);
+        else ctx.lineTo(cx, y);
+      });
+      ctx.stroke();
+      arr.forEach((q, idx) => {
+        const cx = pad.l + colW * idx + colW / 2;
+        const y = pad.t + ph - (q.cpu_ms_per_mb / maxCpuMb) * ph;
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.arc(cx, y, 3.5, 0, Math.PI * 2);
+        ctx.fill();
+      });
+      ctx.restore();
+    };
+    plotCpuLine(tA, '#ffa000');
+    if (tB.length) plotCpuLine(tB, '#00ff87');
+
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#00f5d4';
+    ctx.fillText('Мощность A мВт', pad.l, h - 2);
+    ctx.fillStyle = '#ffa000';
+    ctx.fillText('CPU мс/МБ A', pad.l + 112, h - 2);
+    if (dual) {
+      ctx.fillStyle = '#b388ff';
+      ctx.fillText('Мощность B', pad.l + 204, h - 2);
+    }
+  }
+
+  function drawDomainFlowChart(esA, esB, lblA, lblB) {
+    const { ctx, w, h } = setupCanvas($('domainFlowChart'));
+    ctx.clearRect(0, 0, w, h);
+    const dA = esA?.domain_flows || [];
+    const dB = esB?.domain_flows || [];
+    const list = dA.length ? dA : dB;
+    if (!list.length) return;
+
+    const pad = { l: 315, r: 225, t: 12, b: 24 };
+    const pw = w - pad.l - pad.r;
+    const ph = h - pad.t - pad.b;
+    const maxPkt = Math.max(10, ...dA.map((d) => d.packets_ok), ...dB.map((d) => d.packets_ok)) * 1.1;
+    const dual = Boolean(dA.length && dB.length);
+    const rowH = ph / list.length;
+    const barH = dual ? Math.min(8, (rowH - 10) / 2) : Math.min(13, rowH - 12);
+
+    ctx.font = '10.5px ui-monospace, Consolas, monospace';
+    list.forEach((d, i) => {
+      const mA = dA[i];
+      const mB = dB.find((x) => x.domain === d.domain) || dB[i];
+      const yTop = pad.t + i * rowH + (rowH - (dual ? barH * 2 + 2 : barH)) / 2;
+
+      ctx.fillStyle = '#ffffff';
+      ctx.textAlign = 'right';
+      const roleClean = String(d.role || '').replace(/\s*\([^)]*\)/g, '').trim();
+      const nameStr = `${d.domain.slice(0, 22)} · ${roleClean.slice(0, 20)}`;
+      ctx.fillText(nameStr, pad.l - 12, yTop + (dual ? barH + 2 : barH / 2 + 3.5));
+
+      if (mA) {
+        const bw = Math.max(3, (mA.packets_ok / maxPkt) * pw);
+        ctx.fillStyle = 'rgba(255,255,255,0.05)';
+        ctx.fillRect(pad.l, yTop, pw, barH);
+        ctx.fillStyle = '#00f5d4';
+        ctx.fillRect(pad.l, yTop, bw, barH);
+      }
+      if (mB && dual) {
+        const bw = Math.max(3, (mB.packets_ok / maxPkt) * pw);
+        ctx.fillStyle = 'rgba(255,255,255,0.05)';
+        ctx.fillRect(pad.l, yTop + barH + 2, pw, barH);
+        ctx.fillStyle = '#b388ff';
+        ctx.fillRect(pad.l, yTop + barH + 2, bw, barH);
+      }
+
+      ctx.fillStyle = '#888894';
+      ctx.textAlign = 'left';
+      const right = dual && mA && mB
+        ? `A ${mA.packets_ok} · B ${mB.packets_ok} · RTT ${fmt(mA.avg_rtt_ms, 1)}/${fmt(mB.avg_rtt_ms, 1)}мс`
+        : `${d.packets_ok} шт · ${fmt(d.share_pct, 1)}% · ${fmt(d.avg_rtt_ms, 1)} мс · fo ${d.failovers}`;
+      ctx.fillText(right, pad.l + pw + 8, yTop + (dual ? barH + 2 : barH / 2 + 3.5));
+    });
+
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#00f5d4';
+    ctx.fillText(`Пакеты A · ${lblA.slice(0, 20)}`, pad.l, h - 3);
+    if (dual) {
+      ctx.fillStyle = '#b388ff';
+      ctx.fillText(`Пакеты B · ${lblB.slice(0, 20)}`, pad.l + 200, h - 3);
+    }
   }
 
   function renderAndroidPower() {
@@ -1248,13 +1964,37 @@
     trace((p) => p.p99_ms || 0, maxP99, '#ffa000', false);
     trace((p) => p.rss_mb || 0, maxRss, '#00ff87', true);
 
+    if (!isComplementarySuiteMode() && reportB) {
+      const scB = (reportB.scenarios || []).find((s) => s.id === sc?.id);
+      const ptsB = scB ? (scB.timeseries || []) : [];
+      if (ptsB.length >= 2) {
+        ctx.save();
+        ctx.strokeStyle = '#b388ff';
+        ctx.lineWidth = 1.6;
+        ctx.setLineDash([5, 3]);
+        ctx.beginPath();
+        ptsB.forEach((p, idx) => {
+          const x = pad.l + (p.t_ms / maxT) * pw;
+          const y = pad.t + ph - (Math.max(0, p.p99_ms || 0) / maxP99) * ph;
+          if (idx === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        });
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
     ctx.textAlign = 'left';
     ctx.fillStyle = '#888894';
     ctx.fillText('0 с', pad.l, h - 8);
     ctx.fillStyle = '#ffa000';
-    ctx.fillText('p99 мс', pad.l + 44, h - 8);
+    ctx.fillText('p99 мс A', pad.l + 44, h - 8);
     ctx.fillStyle = '#00ff87';
-    ctx.fillText('RSS МБ пунктир', pad.l + 104, h - 8);
+    ctx.fillText('RSS МБ', pad.l + 114, h - 8);
+    if (!isComplementarySuiteMode() && reportB) {
+      ctx.fillStyle = '#b388ff';
+      ctx.fillText('B p99 пунктир', pad.l + 178, h - 8);
+    }
     ctx.textAlign = 'right';
     ctx.fillStyle = '#888894';
     ctx.fillText((maxT / 1000).toFixed(1) + ' с', pad.l + pw, h - 8);
@@ -1265,12 +2005,16 @@
     const list = getUnifiedScenarios().filter((s) => s.latency_p99_ms > 0);
     const { ctx, w, h } = setupCanvas($('latencyChart'));
     ctx.clearRect(0, 0, w, h);
-    const pad = { l: 170, r: 96, t: 14, b: 28 };
+    const cmp = isCompareMode();
+    const bMap = cmp ? new Map((reportB.scenarios || []).map((s) => [s.id, s])) : new Map();
+    const pad = { l: 170, r: 108, t: 14, b: 28 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
 
     if (!list.length) return;
-    const maxVal = Math.max(1, ...list.map((s) => s.latency_p99_ms));
+    const allP99 = list.map((s) => s.latency_p99_ms);
+    if (cmp) bMap.forEach((s) => allP99.push(s.latency_p99_ms || 0));
+    const maxVal = Math.max(1, ...allP99);
     const mapX = (ms) => pad.l + (Math.sqrt(Math.max(0, ms)) / Math.sqrt(maxVal)) * pw;
 
     ctx.font = '10.5px ui-monospace, Consolas, monospace';
@@ -1289,67 +2033,98 @@
 
     const rowH = ph / list.length;
     list.forEach((s, i) => {
+      const sb = bMap.get(s.id);
       const cy = pad.t + i * rowH + rowH / 2;
       ctx.fillStyle = '#ffffff';
       ctx.textAlign = 'right';
       const lbl = s.label.length > 26 ? s.label.slice(0, 25) + '…' : s.label;
       ctx.fillText(lbl, pad.l - 10, cy + 3.5);
 
+      const yA = sb ? cy - 3 : cy;
       const x50 = mapX(s.latency_p50_ms);
       const x99 = mapX(s.latency_p99_ms);
 
       ctx.strokeStyle = '#222226';
-      ctx.lineWidth = 4;
+      ctx.lineWidth = sb ? 3 : 4;
       ctx.beginPath();
-      ctx.moveTo(pad.l, cy);
-      ctx.lineTo(pad.l + pw, cy);
+      ctx.moveTo(pad.l, yA);
+      ctx.lineTo(pad.l + pw, yA);
       ctx.stroke();
 
-      ctx.strokeStyle = '#b388ff';
-      ctx.lineWidth = 4;
+      ctx.strokeStyle = '#00f5d4';
+      ctx.lineWidth = 3.5;
       ctx.beginPath();
-      ctx.moveTo(x50, cy);
-      ctx.lineTo(x99, cy);
+      ctx.moveTo(x50, yA);
+      ctx.lineTo(x99, yA);
       ctx.stroke();
 
       ctx.fillStyle = '#00f5d4';
       ctx.beginPath();
-      ctx.arc(x50, cy, 4, 0, Math.PI * 2);
+      ctx.arc(x50, yA, 3.5, 0, Math.PI * 2);
       ctx.fill();
-
       ctx.fillStyle = '#ffa000';
       ctx.beginPath();
-      ctx.arc(x99, cy, 4, 0, Math.PI * 2);
+      ctx.arc(x99, yA, 3.5, 0, Math.PI * 2);
       ctx.fill();
+
+      if (sb) {
+        const yB = cy + 4;
+        const xb50 = mapX(sb.latency_p50_ms);
+        const xb99 = mapX(sb.latency_p99_ms);
+        ctx.strokeStyle = '#b388ff';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.moveTo(xb50, yB);
+        ctx.lineTo(xb99, yB);
+        ctx.stroke();
+        ctx.fillStyle = '#b388ff';
+        ctx.beginPath();
+        ctx.arc(xb99, yB, 3.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
 
       ctx.fillStyle = '#888894';
       ctx.textAlign = 'left';
-      ctx.fillText(`${fmt(s.latency_p50_ms, 1)} / ${fmt(s.latency_p99_ms, 1)}`, pad.l + pw + 8, cy + 3.5);
+      const rightTxt = sb
+        ? `${fmt(s.latency_p99_ms, 1)} / ${fmt(sb.latency_p99_ms, 1)}`
+        : `${fmt(s.latency_p50_ms, 1)} / ${fmt(s.latency_p99_ms, 1)}`;
+      ctx.fillText(rightTxt, pad.l + pw + 8, cy + 3.5);
     });
 
     ctx.textAlign = 'left';
     ctx.fillStyle = '#00f5d4';
-    ctx.fillText('p50', pad.l, h - 2);
-    ctx.fillStyle = '#ffa000';
-    ctx.fillText('p99 мс', pad.l + 32, h - 2);
+    ctx.fillText(cmp ? 'A p50..p99' : 'p50', pad.l, h - 2);
+    ctx.fillStyle = cmp ? '#b388ff' : '#ffa000';
+    ctx.fillText(cmp ? 'B p50..p99 мс' : 'p99 мс', pad.l + (cmp ? 78 : 32), h - 2);
   }
 
   function drawScenarioBars() {
     const list = getUnifiedScenarios().filter((s) => s.throughput_mbps >= 0.05);
+    const cmp = isCompareMode();
+    const bMap = cmp ? new Map((reportB.scenarios || []).map((s) => [s.id, s])) : new Map();
     const { ctx, w, h } = setupCanvas($('scenarioBarChart'));
     ctx.clearRect(0, 0, w, h);
-    const pad = { l: 170, r: 108, t: 14, b: 24 };
+    const pad = { l: 170, r: 120, t: 14, b: 24 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
 
     if (!list.length) return;
-    const maxLogM = Math.max(1, ...list.map((s) => Math.log10(1 + s.throughput_mbps)));
-    const maxLogC = Math.max(1, ...list.map((s) => Math.log10(1 + s.cpu_ms_per_mb)));
+    const allM = list.map((s) => s.throughput_mbps);
+    const allC = list.map((s) => s.cpu_ms_per_mb);
+    if (cmp) {
+      bMap.forEach((s) => {
+        allM.push(s.throughput_mbps || 0);
+        allC.push(s.cpu_ms_per_mb || 0);
+      });
+    }
+    const maxLogM = Math.max(1, ...allM.map((v) => Math.log10(1 + v)));
+    const maxLogC = Math.max(1, ...allC.map((v) => Math.log10(1 + v)));
     const rowH = ph / list.length;
     const barH = Math.min(8, Math.max(4, (rowH - 8) / 2));
 
     ctx.font = '10.5px ui-monospace, Consolas, monospace';
     list.forEach((s, i) => {
+      const sb = bMap.get(s.id);
       const y0 = pad.t + i * rowH + (rowH - barH * 2 - 2) / 2;
       ctx.fillStyle = '#ffffff';
       ctx.textAlign = 'right';
@@ -1357,36 +2132,46 @@
       ctx.fillText(lbl, pad.l - 10, y0 + barH + 2);
 
       const wM = (Math.log10(1 + s.throughput_mbps) / maxLogM) * pw;
-      const wC = (Math.log10(1 + s.cpu_ms_per_mb) / maxLogC) * pw;
-
       ctx.fillStyle = 'rgba(255, 255, 255, 0.05)';
       ctx.fillRect(pad.l, y0, pw, barH);
       ctx.fillRect(pad.l, y0 + barH + 2, pw, barH);
 
       ctx.fillStyle = '#00f5d4';
       ctx.fillRect(pad.l, y0, Math.max(2, wM), barH);
-      ctx.fillStyle = '#ffa000';
-      ctx.fillRect(pad.l, y0 + barH + 2, s.cpu_ms_per_mb > 0 ? Math.max(2, wC) : 0, barH);
+      if (sb) {
+        const wMb = (Math.log10(1 + sb.throughput_mbps) / maxLogM) * pw;
+        ctx.fillStyle = '#b388ff';
+        ctx.fillRect(pad.l, y0 + barH + 2, Math.max(2, wMb), barH);
+      } else {
+        const wC = (Math.log10(1 + s.cpu_ms_per_mb) / maxLogC) * pw;
+        ctx.fillStyle = '#ffa000';
+        ctx.fillRect(pad.l, y0 + barH + 2, s.cpu_ms_per_mb > 0 ? Math.max(2, wC) : 0, barH);
+      }
 
       ctx.fillStyle = '#888894';
       ctx.textAlign = 'left';
       const mbpsStr = s.throughput_mbps >= 10 ? fmt(s.throughput_mbps, 0) : fmt(s.throughput_mbps, 1);
-      ctx.fillText(`${mbpsStr}M · ${fmt(s.cpu_ms_per_mb, 1)}ms`, pad.l + pw + 8, y0 + barH + 2);
+      const rightTxt = sb
+        ? `${mbpsStr} / ${sb.throughput_mbps >= 10 ? fmt(sb.throughput_mbps, 0) : fmt(sb.throughput_mbps, 1)}M`
+        : `${mbpsStr}M · ${fmt(s.cpu_ms_per_mb, 1)}ms`;
+      ctx.fillText(rightTxt, pad.l + pw + 8, y0 + barH + 2);
     });
 
     ctx.textAlign = 'left';
     ctx.fillStyle = '#00f5d4';
-    ctx.fillText('Пропускная способность Mbps', pad.l, h - 4);
-    ctx.fillStyle = '#ffa000';
-    ctx.fillText('CPU мс/МБ', pad.l + 196, h - 4);
+    ctx.fillText(cmp ? 'A поток Mbps' : 'Пропускная способность Mbps', pad.l, h - 4);
+    ctx.fillStyle = cmp ? '#b388ff' : '#ffa000';
+    ctx.fillText(cmp ? 'B поток Mbps' : 'CPU мс/МБ', pad.l + (cmp ? 102 : 196), h - 4);
   }
 
   function drawMicroChart() {
     const primary = getPrimaryReport();
     const list = primary?.micro_results || [];
+    const cmp = isCompareMode();
+    const bMicroMap = cmp ? new Map((reportB?.micro_results || []).map((m) => [m.name, m])) : new Map();
     const { ctx, w, h } = setupCanvas($('microChart'));
     ctx.clearRect(0, 0, w, h);
-    const pad = { l: 218, r: 92, t: 14, b: 24 };
+    const pad = { l: 218, r: 108, t: 14, b: 24 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
 
@@ -1397,37 +2182,49 @@
       return;
     }
 
-    const maxOps = Math.max(1, ...list.map((m) => m.ops_per_sec));
+    const allOps = list.map((m) => m.ops_per_sec);
+    if (cmp) bMicroMap.forEach((m) => allOps.push(m.ops_per_sec || 0));
+    const maxOps = Math.max(1, ...allOps);
     const rowH = ph / list.length;
-    const barH = Math.min(13, Math.max(7, rowH - 12));
+    const barH = cmp ? Math.min(7, Math.max(4, (rowH - 10) / 2)) : Math.min(13, Math.max(7, rowH - 12));
 
     ctx.font = '10.5px ui-monospace, Consolas, monospace';
     list.forEach((m, i) => {
-      const y = pad.t + i * rowH + (rowH - barH) / 2;
+      const mb = bMicroMap.get(m.name);
+      const y = pad.t + i * rowH + (rowH - (mb ? barH * 2 + 2 : barH)) / 2;
       ctx.fillStyle = '#ffffff';
       ctx.textAlign = 'right';
       const lbl = m.name.length > 34 ? m.name.slice(0, 33) + '…' : m.name;
-      ctx.fillText(lbl, pad.l - 10, y + barH / 2 + 3.5);
+      ctx.fillText(lbl, pad.l - 10, y + (mb ? barH + 2 : barH / 2 + 3.5));
 
       const logNorm = Math.log10(Math.max(10, m.ops_per_sec)) / Math.log10(Math.max(100, maxOps));
       const bw = Math.max(4, logNorm * pw);
 
       ctx.fillStyle = 'rgba(255, 255, 255, 0.05)';
       ctx.fillRect(pad.l, y, pw, barH);
-      ctx.fillStyle = m.category === 'crypto' || m.category === 'tls' ? '#00f5d4' : '#00ff87';
+      ctx.fillStyle = cmp ? '#00f5d4' : (m.category === 'crypto' || m.category === 'tls' ? '#00f5d4' : '#00ff87');
       ctx.fillRect(pad.l, y, bw, barH);
+
+      if (mb) {
+        const logNormB = Math.log10(Math.max(10, mb.ops_per_sec)) / Math.log10(Math.max(100, maxOps));
+        const bwB = Math.max(4, logNormB * pw);
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.05)';
+        ctx.fillRect(pad.l, y + barH + 2, pw, barH);
+        ctx.fillStyle = '#b388ff';
+        ctx.fillRect(pad.l, y + barH + 2, bwB, barH);
+      }
 
       ctx.fillStyle = '#888894';
       ctx.textAlign = 'left';
-      const rightTxt = m.throughput_mbps > 0
-        ? `${fmt(m.throughput_mbps, 0)} Mbps`
-        : `${fmt(m.ns_per_op, 0)} ns/op`;
-      ctx.fillText(rightTxt, pad.l + pw + 8, y + barH / 2 + 3.5);
+      const rightTxt = mb
+        ? (m.throughput_mbps > 0 ? `${fmt(m.throughput_mbps, 0)}/${fmt(mb.throughput_mbps, 0)}M` : `${fmt(m.ns_per_op, 0)}/${fmt(mb.ns_per_op, 0)}ns`)
+        : (m.throughput_mbps > 0 ? `${fmt(m.throughput_mbps, 0)} Mbps` : `${fmt(m.ns_per_op, 0)} ns/op`);
+      ctx.fillText(rightTxt, pad.l + pw + 8, y + (mb ? barH + 2 : barH / 2 + 3.5));
     });
 
     ctx.textAlign = 'left';
     ctx.fillStyle = '#888894';
-    ctx.fillText('Шкала ops/s логарифмическая', pad.l, h - 4);
+    ctx.fillText(cmp ? 'A бирюзовый · B фиолетовый · шкала ops/s лог' : 'Шкала ops/s логарифмическая', pad.l, h - 4);
   }
 
   function drawHeadroomChart() {
@@ -1530,8 +2327,10 @@
 
     const rows = scenarios.map((s) => {
       const sb = bMap.get(s.id);
-      const speedB = sb ? ` <span class="group-note">/ ${fmt(sb.throughput_mbps, 1)}</span>` : '';
-      const cpuB = sb ? ` <span class="group-note">/ ${fmt(sb.cpu_ms_per_mb, 2)}</span>` : '';
+      const speedB = sb ? ` <div class="group-note" style="color:#b388ff">${fmt(sb.throughput_mbps, 1)} Mbps</div>` : '';
+      const rpsB = sb ? ` <div class="group-note" style="color:#b388ff">${fmt(sb.rps, 0)}</div>` : '';
+      const p99B = sb ? ` <div class="group-note" style="color:#b388ff">${fmt(sb.latency_p99_ms, 2)}</div>` : '';
+      const cpuB = sb ? ` <div class="group-note" style="color:#b388ff">${fmt(sb.cpu_ms_per_mb, 2)}</div>` : '';
       const isStress = String(s._suite || '').toLowerCase() === 'gauntlet';
       const suiteBadge = isComplementarySuiteMode()
         ? `<span class="suite-tag ${isStress ? 'stress' : ''}">${isStress ? 'STRESS' : 'FULL'}</span>`
@@ -1543,9 +2342,9 @@
       return `<tr>
         <td>${suiteBadge}<strong>${escapeHtml(s.label)}</strong><div class="group-note">${escapeHtml(s.transport)} · ${escapeHtml(s.uplink)}</div></td>
         <td class="num">${fmt(s.throughput_mbps, 1)} Mbps${speedB}</td>
-        <td class="num">${fmt(s.rps, 0)}</td>
+        <td class="num">${fmt(s.rps, 0)}${rpsB}</td>
         <td class="num">${fmt(s.latency_p50_ms, 2)}</td>
-        <td class="num">${fmt(s.latency_p99_ms, 2)}</td>
+        <td class="num">${fmt(s.latency_p99_ms, 2)}${p99B}</td>
         <td class="num">${fmt(s.engine_cpu_pct, 1)}%</td>
         <td class="num">${fmt(s.cpu_ms_per_mb, 2)}${cpuB}</td>
         <td class="num">${hitPct}</td>
@@ -1566,6 +2365,8 @@
 
     const primary = getPrimaryReport();
     const micro = primary?.micro_results || [];
+    const cmp = isCompareMode();
+    const bMicroMap = cmp ? new Map((reportB?.micro_results || []).map((m) => [m.name, m])) : new Map();
     $('microPanel').classList.toggle('hidden', micro.length === 0);
     if (micro.length) {
       $('microTable').innerHTML = `
@@ -1573,16 +2374,23 @@
           <th>Операция</th><th>Модуль</th><th class="num">Итераций</th><th class="num">Среднее нс/оп</th>
           <th class="num">p50 нс</th><th class="num">p99 нс</th><th class="num">Поток</th><th class="num">Операций/с</th>
         </tr></thead>
-        <tbody>${micro.map((m) => `<tr>
-          <td><strong>${escapeHtml(m.name)}</strong></td>
-          <td class="group-note">${escapeHtml(m.category)}</td>
-          <td class="num">${m.iters}</td>
-          <td class="num">${fmt(m.ns_per_op, 1)}</td>
-          <td class="num">${fmt(m.p50_ns, 1)}</td>
-          <td class="num">${fmt(m.p99_ns, 1)}</td>
-          <td class="num">${m.throughput_mbps > 0 ? fmt(m.throughput_mbps, 1) + ' Mbps' : '-'}</td>
-          <td class="num">${fmt(m.ops_per_sec, 0)}</td>
-        </tr>`).join('')}</tbody>`;
+        <tbody>${micro.map((m) => {
+          const mb = bMicroMap.get(m.name);
+          const avgB = mb ? `<div class="group-note" style="color:#b388ff">${fmt(mb.ns_per_op, 1)}</div>` : '';
+          const p99B = mb ? `<div class="group-note" style="color:#b388ff">${fmt(mb.p99_ns, 1)}</div>` : '';
+          const mbpsB = mb ? `<div class="group-note" style="color:#b388ff">${mb.throughput_mbps > 0 ? fmt(mb.throughput_mbps, 1) + ' Mbps' : '-'}</div>` : '';
+          const opsB = mb ? `<div class="group-note" style="color:#b388ff">${fmt(mb.ops_per_sec, 0)}</div>` : '';
+          return `<tr>
+            <td><strong>${escapeHtml(m.name)}</strong></td>
+            <td class="group-note">${escapeHtml(m.category)}</td>
+            <td class="num">${m.iters}</td>
+            <td class="num">${fmt(m.ns_per_op, 1)}${avgB}</td>
+            <td class="num">${fmt(m.p50_ns, 1)}</td>
+            <td class="num">${fmt(m.p99_ns, 1)}${p99B}</td>
+            <td class="num">${m.throughput_mbps > 0 ? fmt(m.throughput_mbps, 1) + ' Mbps' : '-'}${mbpsB}</td>
+            <td class="num">${fmt(m.ops_per_sec, 0)}${opsB}</td>
+          </tr>`;
+        }).join('')}</tbody>`;
     }
 
     const live = primary?.live_probes || [];
@@ -1609,7 +2417,9 @@
     $('dashboard').classList.toggle('hidden', !hasData);
     if (!hasData) return;
     renderMeta();
+    renderBinaryCompare();
     renderHeroAndKpis();
+    renderEnergySurvival();
     renderAndroidPower();
     renderDiagnostics();
     populateScenarioSelect();
@@ -1625,6 +2435,17 @@
 
   window.addEventListener('resize', () => {
     if (reportA) {
+      const primary = getPrimaryReport();
+      const stress = getStressReport();
+      const esA = getEnergySurvival(primary) || getEnergySurvival(stress);
+      const esB = isCompareMode() ? getEnergySurvival(reportB) : null;
+      if (esA || esB) {
+        const lblA = labelForReport(primary || reportA, 'A');
+        const lblB = reportB ? labelForReport(reportB, 'B') : 'B';
+        drawEnergyBreakdownChart(esA, esB, lblA, lblB);
+        drawQosScalingChart(esA, esB, lblA, lblB);
+        drawDomainFlowChart(esA, esB, lblA, lblB);
+      }
       drawTimeline();
       drawStabilityChart();
       drawLatency();

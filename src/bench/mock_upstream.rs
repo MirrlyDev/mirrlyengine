@@ -687,7 +687,7 @@ pub async fn bench_dial_upstream_ws(
             .connect(sni, split_stream)
             .await
             .map_err(crate::ws::WsError::Io)?;
-        crate::ws::WsStream::Tls(tls)
+        crate::ws::WsStream::Tls(Box::new(tls))
     } else {
         crate::ws::WsStream::Plain(tcp)
     };

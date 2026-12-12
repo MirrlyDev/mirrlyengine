@@ -318,6 +318,27 @@ impl Balancer {
             .cloned()
     }
 
+    pub fn is_active_domain_healthy(
+        &self,
+        dc_id: i32,
+        is_media: bool,
+        host_or_domain: &str,
+    ) -> bool {
+        let gen = self.current_generation;
+        let target_key = DcTargetKey::new(dc_id, is_media);
+        let domain_norm = normalize_domain(host_or_domain);
+        let Some(active) = self.active_domains.get(&(gen, target_key)) else {
+            return false;
+        };
+        if active != &domain_norm {
+            return false;
+        }
+        self.stats
+            .get(&(gen, target_key))
+            .and_then(|map| map.get(&domain_norm))
+            .is_some_and(|st| st.consecutive_failures == 0)
+    }
+
     /// Returns the fastest domain specifically for this `(dc_id, is_media)` on the current generation.
     /// MOB-026: Does NOT fall back to DC2! Each DC and media class is strictly isolated.
     pub fn get_fastest_domain_for_dc(&self, dc_id: i32, is_media: bool) -> Option<String> {

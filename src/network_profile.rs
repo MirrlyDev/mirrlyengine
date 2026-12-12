@@ -2,15 +2,74 @@ use crate::config::{MOBILE_NETWORK, POWER_SAVE_MODE, SCREEN_ON, SCREEN_WAKE_NOTI
 use once_cell::sync::Lazy;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 /// Lock-free mirror of `NetworkProfile::is_offline()` for zero-overhead hot-path checks.
 pub static NETWORK_OFFLINE: AtomicBool = AtomicBool::new(false);
+pub static NETWORK_CONSTRAINED: AtomicBool = AtomicBool::new(cfg!(target_os = "android"));
+pub static NETWORK_CELLULAR: AtomicBool = AtomicBool::new(cfg!(target_os = "android"));
+pub static NETWORK_CONGESTED: AtomicBool = AtomicBool::new(false);
+pub static WEBSOCKET_KEEP_ALIVE_SECS: AtomicU64 = AtomicU64::new(60);
+pub static HAPPY_EYEBALLS_DELAY_MS: AtomicU64 = AtomicU64::new(0);
+pub static SLI_SMOOTHED_RTT_MS: AtomicI64 = AtomicI64::new(-1);
+pub static SLI_JITTER_MS: AtomicU64 = AtomicU64::new(0);
+pub static SLI_DOWNSTREAM_BPS: AtomicU64 = AtomicU64::new(0);
+pub static ESTIMATED_DOWN_KBPS: AtomicU32 = AtomicU32::new(0);
+pub static IP_FAMILY_PREF_CODE: AtomicU8 = AtomicU8::new(0);
+pub static CURRENT_NETWORK_GEN: AtomicU64 = AtomicU64::new(1);
+
+const IP_FAMILY_DUAL_STACK: u8 = 0;
+const IP_FAMILY_IPV4_ONLY: u8 = 1;
+const IP_FAMILY_IPV6_FIRST: u8 = 2;
+
+#[inline]
+fn encode_ip_family(pref: &str) -> u8 {
+    match pref {
+        "IPV4_ONLY" => IP_FAMILY_IPV4_ONLY,
+        "IPV6_FIRST" => IP_FAMILY_IPV6_FIRST,
+        _ => IP_FAMILY_DUAL_STACK,
+    }
+}
 
 #[inline]
 pub fn is_network_offline() -> bool {
     NETWORK_OFFLINE.load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn is_constrained_fast() -> bool {
+    NETWORK_CONSTRAINED.load(Ordering::Relaxed) || MOBILE_NETWORK.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn is_cellular_fast() -> bool {
+    NETWORK_CELLULAR.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn is_congested_fast() -> bool {
+    NETWORK_CONGESTED.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn websocket_keep_alive_secs_fast() -> u64 {
+    WEBSOCKET_KEEP_ALIVE_SECS.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn happy_eyeballs_delay_ms_fast() -> u64 {
+    HAPPY_EYEBALLS_DELAY_MS.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn sli_metrics_fast() -> (i64, u64, u64, u32) {
+    (
+        SLI_SMOOTHED_RTT_MS.load(Ordering::Relaxed),
+        SLI_JITTER_MS.load(Ordering::Relaxed),
+        SLI_DOWNSTREAM_BPS.load(Ordering::Relaxed),
+        ESTIMATED_DOWN_KBPS.load(Ordering::Relaxed),
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -202,6 +261,17 @@ pub fn apply_profile(profile: NetworkProfile) -> NetworkProfile {
 
         let now_offline = effective.is_offline();
         NETWORK_OFFLINE.store(now_offline, Ordering::Release);
+        NETWORK_CONSTRAINED.store(effective.is_constrained(), Ordering::Relaxed);
+        NETWORK_CELLULAR.store(effective.cellular, Ordering::Relaxed);
+        NETWORK_CONGESTED.store(effective.congested, Ordering::Relaxed);
+        WEBSOCKET_KEEP_ALIVE_SECS.store(effective.websocket_keep_alive_seconds, Ordering::Relaxed);
+        HAPPY_EYEBALLS_DELAY_MS.store(effective.happy_eyeballs_delay_ms, Ordering::Relaxed);
+        SLI_SMOOTHED_RTT_MS.store(effective.transport_sli.smoothed_rtt_ms, Ordering::Relaxed);
+        SLI_JITTER_MS.store(effective.transport_sli.jitter_ms, Ordering::Relaxed);
+        SLI_DOWNSTREAM_BPS.store(effective.transport_sli.downstream_bps, Ordering::Relaxed);
+        ESTIMATED_DOWN_KBPS.store(effective.estimated_down_kbps, Ordering::Relaxed);
+        IP_FAMILY_PREF_CODE.store(encode_ip_family(&effective.ip_family_preference), Ordering::Relaxed);
+        CURRENT_NETWORK_GEN.store(effective.generation, Ordering::Release);
 
         if changed {
             MOBILE_NETWORK.store(effective.cellular || effective.metered, Ordering::Relaxed);
@@ -243,16 +313,17 @@ pub fn get_profile() -> NetworkProfile {
     EFFECTIVE_NETWORK_PROFILE.read().clone()
 }
 
+#[inline]
 pub fn current_generation() -> u64 {
-    EFFECTIVE_NETWORK_PROFILE.read().generation
+    CURRENT_NETWORK_GEN.load(Ordering::Acquire)
 }
 
 /// Filters every outbound resolver result at the engine boundary. This applies
 /// equally to MTProto, SOCKS5 Worker WSS and VPN dial paths.
 pub fn filter_ip_family(ips: Vec<IpAddr>) -> Vec<IpAddr> {
-    match get_profile().ip_family_preference.as_str() {
-        "IPV4_ONLY" => ips.into_iter().filter(|ip| ip.is_ipv4()).collect(),
-        "IPV6_FIRST" => {
+    match IP_FAMILY_PREF_CODE.load(Ordering::Relaxed) {
+        IP_FAMILY_IPV4_ONLY => ips.into_iter().filter(|ip| ip.is_ipv4()).collect(),
+        IP_FAMILY_IPV6_FIRST => {
             let mut v6 = Vec::new();
             let mut v4 = Vec::new();
             for ip in ips {
@@ -300,11 +371,7 @@ pub fn update_runtime_power(screen_on: bool, power_save_mode: bool) -> bool {
     }
     profile.screen_on = screen_on;
     profile.power_save_mode = power_save_mode;
-    let going_sleep_cellular = !screen_on && MOBILE_NETWORK.load(Ordering::Relaxed) && crate::autopilot::is_auto_pilot_enabled();
     apply_profile(profile);
-    if going_sleep_cellular {
-        crate::socks5::scrub_idle_warm_pool();
-    }
     woke_up
 }
 

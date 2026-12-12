@@ -6,17 +6,18 @@ use mirrlyengine::cfproxy::{
     is_uplink_temporarily_blocked, record_uplink_failure, record_uplink_success,
     reset_global_uplink_backoff, resolve_dual_stack_ips, try_acquire_uplink_dial,
 };
-use mirrlyengine::config::{CFPROXY, CFPROXY_ENABLED};
+use mirrlyengine::config::{reset_runtime_thermal_state, CFPROXY, CFPROXY_ENABLED};
 use mirrlyengine::crypto::{new_aes_ctr, MsgSplitter};
 use mirrlyengine::network_profile::{apply_profile, get_profile, is_network_offline, NetworkProfile};
 use mirrlyengine::ws::{
     compute_sec_websocket_accept, ws_connect_happy_eyeballs_split_with_tls,
-    ws_handshake_plain_ext, HeartbeatPolicy, WsError,
+    ws_handshake_plain_ext, HeartbeatPolicy, RawWebSocket, WsError, OP_PING,
 };
 use mirrlyengine::{
-    OnScreenWakeup, SetNetworkProfileJson, SetScreenState, SetSecret, SetSocks5Optimistic,
+    GetBatteryQoSLevel, GetMtprotoListenPort, GetSocks5ListenPort, OnScreenWakeup,
+    SetBatteryQoSLevel, SetNetworkProfileJson, SetScreenState, SetSecret, SetSocks5Optimistic,
     SetTlsEnabled, SetWsHttpFallbackEnabled, StartProxy, StartSocks5Proxy, StopProxy,
-    WarmupWsPool, GetMtprotoListenPort, GetSocks5ListenPort,
+    WarmupWsPool,
 };
 use std::ffi::CString;
 use std::io::{Read, Write};
@@ -38,6 +39,8 @@ struct EnvRestoreGuard {
     prev_tls: i32,
     prev_http_fallback: i32,
     prev_optimistic: i32,
+    prev_qos: i32,
+    prev_autopilot: bool,
 }
 
 impl EnvRestoreGuard {
@@ -51,6 +54,8 @@ impl EnvRestoreGuard {
             prev_tls: mirrlyengine::IsTlsEnabled(),
             prev_http_fallback: mirrlyengine::IsWsHttpFallbackEnabled(),
             prev_optimistic: mirrlyengine::IsSocks5Optimistic(),
+            prev_qos: GetBatteryQoSLevel(),
+            prev_autopilot: mirrlyengine::autopilot::is_auto_pilot_enabled(),
         }
     }
 }
@@ -58,6 +63,10 @@ impl EnvRestoreGuard {
 impl Drop for EnvRestoreGuard {
     fn drop(&mut self) {
         StopProxy();
+        reset_runtime_thermal_state();
+        SetBatteryQoSLevel(self.prev_qos);
+        mirrlyengine::autopilot::set_auto_pilot_enabled(self.prev_autopilot);
+        mirrlyengine::socks5::clear_socks5_demand();
         let mut restored = self.prev_profile.clone();
         let cur_gen = get_profile().generation;
         if restored.generation < cur_gen {
@@ -472,4 +481,207 @@ async fn protect_socket_failure_aborts_immediately_without_port_80_rescue() {
         1,
         "PermissionDenied/unreachable must abort after 1 socket, not try all 4 candidates"
     );
+}
+
+#[tokio::test]
+async fn sleep_heartbeat_120s_nat_drop_guard_and_warm_pool_shutdown() {
+    use mirrlyengine::proxy::{DcSlot, PoolEntry, WsPool};
+    use mirrlyengine::socks5::{record_socks5_demand, target_warm_capacity, Socks5WarmKey};
+    use std::sync::Arc;
+
+    let _lock = TEST_LOCK.lock().await;
+    let _restore = EnvRestoreGuard::new();
+    reset_runtime_thermal_state();
+    SetBatteryQoSLevel(0);
+
+    // 1. Screen-off / power-save heartbeat backs off to 120s regardless of explicit keepalive.
+    let mut prof = NetworkProfile {
+        generation: get_profile().generation + 1,
+        validated: true,
+        suspended: false,
+        transport: "CELLULAR".to_string(),
+        cellular: true,
+        wifi: false,
+        screen_on: false,
+        power_save_mode: false,
+        websocket_keep_alive_seconds: 15,
+        ..Default::default()
+    };
+    apply_profile(prof.clone());
+    assert_eq!(
+        HeartbeatPolicy::effective().idle_before_ping,
+        Duration::from_secs(120)
+    );
+    prof.websocket_keep_alive_seconds = 0;
+    prof.generation += 1;
+    apply_profile(prof.clone());
+    assert_eq!(
+        HeartbeatPolicy::effective().idle_before_ping,
+        Duration::from_secs(120)
+    );
+
+    prof.screen_on = true;
+    prof.power_save_mode = true;
+    prof.generation += 1;
+    apply_profile(prof.clone());
+    assert_eq!(
+        HeartbeatPolicy::effective().idle_before_ping,
+        Duration::from_secs(120)
+    );
+
+    // 2. Autopilot NAT step-down must NOT mutate keep-alive during sleep, power save, or QoS >= 1.
+    prof.power_save_mode = false;
+    prof.screen_on = false;
+    prof.websocket_keep_alive_seconds = 60;
+    prof.generation += 1;
+    apply_profile(prof.clone());
+    mirrlyengine::autopilot::set_auto_pilot_enabled(true);
+    mirrlyengine::autopilot::record_idle_nat_drop();
+    mirrlyengine::autopilot::record_idle_nat_drop();
+    assert_eq!(get_profile().websocket_keep_alive_seconds, 60);
+
+    prof.screen_on = true;
+    prof.generation += 1;
+    apply_profile(prof.clone());
+    SetBatteryQoSLevel(1);
+    mirrlyengine::autopilot::record_idle_nat_drop();
+    mirrlyengine::autopilot::record_idle_nat_drop();
+    assert_eq!(get_profile().websocket_keep_alive_seconds, 60);
+    SetBatteryQoSLevel(0);
+
+    // 3. WsPool and SOCKS5 standby warm pools drop to 0 target on screen_off and QoS >= 2,
+    //    and housekeeper immediately drains ready sockets on QoS >= 2 without bumping generation.
+    CFPROXY_ENABLED.store(true, Ordering::Relaxed);
+    record_socks5_demand();
+    assert_eq!(
+        target_warm_capacity(Socks5WarmKey {
+            dc: 2,
+            is_media: false
+        }),
+        1
+    );
+    SetScreenState(0, 0);
+    assert_eq!(
+        target_warm_capacity(Socks5WarmKey {
+            dc: 2,
+            is_media: false
+        }),
+        0
+    );
+    SetScreenState(1, 0);
+    SetBatteryQoSLevel(2);
+    assert_eq!(
+        target_warm_capacity(Socks5WarmKey {
+            dc: 2,
+            is_media: false
+        }),
+        0
+    );
+    SetBatteryQoSLevel(0);
+
+    let cancel = CancellationToken::new();
+    let pool = Arc::new(WsPool::new(cancel.clone()));
+    pool.start_housekeeper();
+    let dc2 = DcSlot { dc: 2, is_media: 0 };
+    assert_eq!(pool.target_size(dc2), 1);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (cli, srv) = tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+    let _srv = srv.unwrap();
+    let raw_ws = Arc::new(RawWebSocket::from_plain_stream_for_heartbeat_test(
+        cli.unwrap(),
+    ));
+    let slot = pool.get_slot_sync(dc2);
+    let gen_before = pool.current_generation();
+    let inserted = slot
+        .push_if_below(
+            PoolEntry {
+                ws: raw_ws,
+                domain: "warm.example.com".to_string(),
+                created: std::time::SystemTime::UNIX_EPOCH
+                    .elapsed()
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0),
+            },
+            2,
+        )
+        .is_ok();
+    assert!(inserted);
+    pool.notify_housekeeper();
+    assert_eq!(slot.ready_count(), 1);
+
+    SetBatteryQoSLevel(2);
+    assert_eq!(pool.target_size(dc2), 0);
+    let mut drained_ok = false;
+    for _ in 0..30 {
+        if slot.ready_count() == 0 {
+            drained_ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(drained_ok, "housekeeper must drain ready sockets on QoS=2");
+    assert_eq!(pool.current_generation(), gen_before);
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn wake_screen_on_sends_immediate_liveness_ping_after_sleep_idle() {
+    use std::sync::Arc;
+
+    let _lock = TEST_LOCK.lock().await;
+    let _restore = EnvRestoreGuard::new();
+    reset_runtime_thermal_state();
+    SetBatteryQoSLevel(0);
+
+    let online = NetworkProfile {
+        generation: get_profile().generation + 1,
+        validated: true,
+        suspended: false,
+        transport: "CELLULAR".to_string(),
+        cellular: true,
+        wifi: false,
+        screen_on: false,
+        power_save_mode: false,
+        websocket_keep_alive_seconds: 0,
+        ..Default::default()
+    };
+    apply_profile(online);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (client, server_res) = tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+    let client = client.unwrap();
+    let (mut server, _) = server_res.unwrap();
+
+    let ws = Arc::new(RawWebSocket::from_plain_stream_for_heartbeat_test(client));
+    // Simulate 25s of silence during screen_off (< 120s sleep interval, >= 15s wake threshold).
+    ws.set_last_frame_activity_age_ms_for_test(25_000);
+
+    let cancel = CancellationToken::new();
+    let hb_ws = ws.clone();
+    let hb_cancel = cancel.clone();
+    let hb_task = tokio::spawn(async move { hb_ws.run_effective_heartbeat_for_test(hb_cancel).await });
+
+    // Confirm no ping is sent while sleeping at 25s idle (target interval is 120s).
+    let mut hdr = [0u8; 2];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(40), server.read_exact(&mut hdr))
+            .await
+            .is_err(),
+        "sleep heartbeat must not ping early at 25s idle"
+    );
+
+    // Transition screen_on: false -> true; heartbeat loop must probe liveness immediately.
+    SetScreenState(1, 0);
+    tokio::time::timeout(Duration::from_millis(500), server.read_exact(&mut hdr))
+        .await
+        .expect("wake must trigger immediate liveness ping")
+        .expect("read ping header");
+    assert_eq!(hdr[0] & 0x0f, OP_PING);
+    assert!(ws.heartbeat_is_waiting_for_pong());
+
+    cancel.cancel();
+    let _ = hb_task.await;
 }

@@ -3,3 +3,6 @@ rustflags = ["-C", "link-arg=-Wl,--build-id=sha1"]
 
 [target.'cfg(all(target_os = "android", any(target_arch = "aarch64", target_arch = "x86_64")))']
 rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384"]
+
+[target.'cfg(all(target_arch = "aarch64", any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "ios")))']
+rustflags = ["--cfg", "aes_armv8"]

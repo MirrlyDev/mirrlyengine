@@ -33,16 +33,17 @@ use crate::ws::{
 };
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::Bytes;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use h2::client::SendRequest;
 use once_cell::sync::Lazy;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, Notify, Semaphore};
+use tokio::sync::{mpsc, Semaphore};
 use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
 
@@ -54,15 +55,30 @@ const MAX_REPLAY_ATTEMPTS: usize = 3;
 const REPLAY_DEADLINE: Duration = Duration::from_secs(30);
 /// Concurrency cap across a single pooled HTTP/2 connection (`H2Lane`).
 const MAX_CONCURRENT_LANE_REQS: usize = 16;
-/// Per-client-connection concurrency cap so one stream cannot starve sibling channels.
-const MAX_CHANNEL_INFLIGHT_REQS: usize = 4;
 /// Per-client-connection buffered RPC byte budget before backpressuring socket reads.
 const MAX_CHANNEL_INFLIGHT_BYTES: usize = 16 * 1024 * 1024;
 const CLIENT_READ_BUF_SIZE: usize = 64 * 1024;
 const H2_LANE_IDLE_TTL: Duration = Duration::from_secs(55);
 const H2_UNSUPPORTED_TTL: Duration = Duration::from_secs(300);
 const RPC_POST_TIMEOUT: Duration = Duration::from_secs(35);
-const MAX_LANES_PER_SLOT: usize = 2;
+
+#[inline]
+fn max_channel_inflight_reqs() -> usize {
+    match crate::config::get_battery_qos_level() {
+        2 => 1,
+        1 => 2,
+        _ => 4,
+    }
+}
+
+#[inline]
+fn max_lanes_per_slot() -> usize {
+    if crate::config::get_battery_qos_level() >= 1 {
+        1
+    } else {
+        2
+    }
+}
 
 const CHROME_ORIGIN: &str = "https://web.telegram.org";
 const CHROME_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
@@ -138,6 +154,74 @@ pub fn clear_pool() {
     H2_UNSUPPORTED.lock().clear();
 }
 
+/// Returns `(pooled_alive_lanes, unsupported_domains_for_current_gen)` for live telemetry.
+pub fn summary_counts() -> (usize, usize) {
+    let gen = current_generation();
+    let now = Instant::now();
+    let pooled_lanes: usize = {
+        let guard = H2_POOL.lock();
+        guard
+            .iter()
+            .filter(|(k, _)| k.generation == gen)
+            .map(|(_, lanes)| {
+                lanes
+                    .iter()
+                    .filter(|l| l.is_alive() && !l.is_idle_expired())
+                    .count()
+            })
+            .sum()
+    };
+    let unsupported_domains = {
+        let mut map = H2_UNSUPPORTED.lock();
+        map.retain(|_, (until, g)| *g == gen && *until > now);
+        map.len()
+    };
+    (pooled_lanes, unsupported_domains)
+}
+
+/// Evicts idle-expired, dead, or (while sleeping / QoS=2) cached standby HTTP/2 lanes
+/// while preserving `H2_UNSUPPORTED` capability discovery and active in-use sessions.
+pub fn evict_idle_lanes() {
+    let drain_standby =
+        !crate::config::is_screen_on() || crate::config::get_battery_qos_level() >= 2;
+    let expected_gen = current_generation();
+    let mut to_mark_dead = Vec::new();
+    {
+        let mut guard = H2_POOL.lock();
+        guard.retain(|k, lanes| {
+            if k.generation != expected_gen {
+                to_mark_dead.append(lanes);
+                return false;
+            }
+            if drain_standby {
+                for lane in lanes.drain(..) {
+                    // Only terminate lanes held solely by the pool so active background
+                    // transfers retain their existing H2 connection until completion.
+                    if Arc::strong_count(&lane) == 1 || !lane.is_alive() {
+                        to_mark_dead.push(lane);
+                    }
+                }
+                return false;
+            }
+            let mut i = 0;
+            while i < lanes.len() {
+                if !lanes[i].is_alive() || lanes[i].is_idle_expired() {
+                    let lane = lanes.swap_remove(i);
+                    if Arc::strong_count(&lane) == 1 || !lane.is_alive() {
+                        to_mark_dead.push(lane);
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            !lanes.is_empty()
+        });
+    }
+    for lane in to_mark_dead {
+        lane.mark_dead();
+    }
+}
+
 fn is_domain_h2_unsupported(domain: &str, net_gen: u64) -> bool {
     let now = Instant::now();
     let mut map = H2_UNSUPPORTED.lock();
@@ -204,7 +288,7 @@ fn store_cached_lane(lane: &Arc<H2Lane>) {
     let mut guard = H2_POOL.lock();
     let list = guard.entry(key).or_default();
     list.retain(|l| l.is_alive() && !l.is_idle_expired());
-    if list.len() < MAX_LANES_PER_SLOT {
+    if list.len() < max_lanes_per_slot() {
         list.push(lane.clone());
     }
 }
@@ -852,12 +936,7 @@ async fn bridge_h2_core(
 
     let (mut c_read, mut c_write) = client.into_split();
     let (reply_tx, mut reply_rx) = mpsc::channel::<Vec<u8>>(64);
-    let channel_permits = Arc::new(Semaphore::new(MAX_CHANNEL_INFLIGHT_REQS));
-    let byte_budget = Arc::new(Semaphore::new(MAX_CHANNEL_INFLIGHT_BYTES));
-    let inflight_done = Arc::new(Notify::new());
-    let inflight_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let lane_slot = Arc::new(tokio::sync::Mutex::new(lane));
-    let useful_rx_seen = Arc::new(AtomicBool::new(false));
+    let lane_slot = Arc::new(parking_lot::Mutex::new(lane));
     let domain_owned = chosen_domain.to_string();
     let base_domain = crate::balancer::normalize_domain(chosen_domain);
     let net_gen = current_generation();
@@ -905,6 +984,92 @@ async fn bridge_h2_core(
         }
     };
 
+    enum ClientReadChunk {
+        Plain(usize),
+        Tls(Vec<u8>),
+        Eof,
+    }
+
+    struct InflightRpc {
+        pkt_cost: usize,
+        result: Result<Vec<u8>, String>,
+    }
+
+    async fn run_h2_rpc_task(
+        lane_slot: Arc<parking_lot::Mutex<Arc<H2Lane>>>,
+        pkt: Vec<u8>,
+        pkt_cost: usize,
+        scope: ProtoScope,
+        cancel: CancellationToken,
+    ) -> InflightRpc {
+        let mut lane_cur = { lane_slot.lock().clone() };
+        let rpc_res = send_rpc_with_replay(&mut lane_cur, &pkt, scope, &cancel).await;
+        {
+            let mut slot = lane_slot.lock();
+            if !Arc::ptr_eq(&*slot, &lane_cur) && lane_cur.is_alive() {
+                *slot = lane_cur;
+            }
+        }
+        InflightRpc {
+            pkt_cost,
+            result: rpc_res,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_rpc_done(
+        done: InflightRpc,
+        useful_rx_seen: &mut bool,
+        pool_opt: &Option<Arc<WsPool>>,
+        effective_dc: i32,
+        net_gen: u64,
+        base_domain: &str,
+        stats: &'static Stats,
+        reply_tx: &mpsc::Sender<Vec<u8>>,
+        session_cancel: &CancellationToken,
+    ) -> bool {
+        match done.result {
+            Ok(resp) => {
+                if !resp.is_empty() {
+                    if !*useful_rx_seen {
+                        *useful_rx_seen = true;
+                        if let Some(ref pool) = pool_opt {
+                            pool.record_useful_rx(effective_dc, true);
+                        }
+                        if !base_domain.is_empty() {
+                            BALANCER.write().record_useful_success(
+                                net_gen,
+                                effective_dc,
+                                true,
+                                base_domain,
+                            );
+                        }
+                    }
+                    let sent = tokio::select! {
+                        _ = session_cancel.cancelled() => false,
+                        res = reply_tx.send(resp) => res.is_ok(),
+                    };
+                    if !sent {
+                        session_cancel.cancel();
+                        return false;
+                    }
+                }
+                true
+            }
+            Err(err) => {
+                crate::ldebug!("H2 /api RPC failed: {}", err);
+                stats.ws_errors.fetch_add(1, Ordering::Relaxed);
+                if !base_domain.is_empty() {
+                    BALANCER
+                        .write()
+                        .record_failure(net_gen, effective_dc, true, base_domain);
+                }
+                session_cancel.cancel();
+                false
+            }
+        }
+    }
+
     let bytes_up_stat = metrics.bytes_up;
     let scope = metrics.scope;
     let pool_opt = metrics.pool;
@@ -912,149 +1077,215 @@ async fn bridge_h2_core(
     let up_task = async move {
         let mut reader = PacketReader::new(proto_type);
         let mut read_buf = vec![0u8; CLIENT_READ_BUF_SIZE];
-        let mut pending_initial = Some(initial_clt_data);
+        let mut pending_pkts: VecDeque<Vec<u8>> = VecDeque::new();
+        let mut inflight_futs = FuturesUnordered::new();
+        let mut inflight_bytes: usize = 0;
+        let mut useful_rx_seen = false;
         let mut read_eof = false;
+        let mut read_aborted = false;
 
-        while !session_cancel.is_cancelled() {
-            if let Some(mut initial) = pending_initial.take() {
-                if !initial.is_empty() {
-                    let n = initial.len() as i64;
-                    stats.bytes_up.fetch_add(n, Ordering::Relaxed);
-                    bytes_up_stat.fetch_add(n, Ordering::Relaxed);
-                    clt_dec.xor(&mut initial);
-                    reader.push(&initial);
+        if !initial_clt_data.is_empty() {
+            let mut initial = initial_clt_data;
+            let n = initial.len() as i64;
+            stats.bytes_up.fetch_add(n, Ordering::Relaxed);
+            bytes_up_stat.fetch_add(n, Ordering::Relaxed);
+            clt_dec.xor(&mut initial);
+            reader.push(&initial);
+            match reader.drain_packets() {
+                Ok(packets) => pending_pkts.extend(packets),
+                Err(reason) => {
+                    crate::ldebug!("H2 bridge PacketReader rejected {}: {}", domain_owned, reason);
+                    session_cancel.cancel();
+                    read_aborted = true;
                 }
-            } else if is_faketls {
-                let res = tokio::select! {
-                    _ = session_cancel.cancelled() => break,
-                    r = read_tls_app_data(&mut c_read) => r,
+            }
+        }
+
+        while !session_cancel.is_cancelled() && !read_eof && !read_aborted {
+            // Dispatch queued RPC packets up to current concurrency and byte budgets inside
+            // session-local FuturesUnordered instead of spawning a Tokio task per packet.
+            while let Some(front_len) = pending_pkts.front().map(|p| p.len()) {
+                let pkt_cost = front_len.clamp(1, MAX_CHANNEL_INFLIGHT_BYTES);
+                if inflight_futs.len() >= max_channel_inflight_reqs()
+                    || (inflight_bytes > 0
+                        && inflight_bytes + pkt_cost > MAX_CHANNEL_INFLIGHT_BYTES)
+                {
+                    break;
+                }
+                if let Some(pkt) = pending_pkts.pop_front() {
+                    inflight_bytes += pkt_cost;
+                    inflight_futs.push(run_h2_rpc_task(
+                        lane_slot.clone(),
+                        pkt,
+                        pkt_cost,
+                        scope,
+                        session_cancel.clone(),
+                    ));
+                }
+            }
+
+            if !pending_pkts.is_empty() {
+                tokio::select! {
+                    _ = session_cancel.cancelled() => {
+                        read_aborted = true;
+                        break;
+                    }
+                    Some(done) = inflight_futs.next(), if !inflight_futs.is_empty() => {
+                        inflight_bytes = inflight_bytes.saturating_sub(done.pkt_cost);
+                        if !handle_rpc_done(
+                            done,
+                            &mut useful_rx_seen,
+                            &pool_opt,
+                            effective_dc,
+                            net_gen,
+                            &base_domain,
+                            stats,
+                            &reply_tx,
+                            &session_cancel,
+                        ).await {
+                            read_aborted = true;
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // Pin read_fut in a sub-scope across RPC completions so multi-read frames (especially
+            // FakeTLS records) are never dropped mid-frame while releasing &mut read_buf afterward.
+            let chunk_res = {
+                let read_fut = async {
+                    if is_faketls {
+                        match read_tls_app_data(&mut c_read).await {
+                            Ok(d) if !d.is_empty() => Ok(ClientReadChunk::Tls(d)),
+                            Ok(_) => Ok(ClientReadChunk::Eof),
+                            Err(e) => Err(e),
+                        }
+                    } else {
+                        match c_read.read(&mut read_buf).await {
+                            Ok(0) => Ok(ClientReadChunk::Eof),
+                            Ok(n) => Ok(ClientReadChunk::Plain(n)),
+                            Err(e) => Err(e),
+                        }
+                    }
                 };
+                tokio::pin!(read_fut);
+
+                loop {
+                    tokio::select! {
+                        _ = session_cancel.cancelled() => {
+                            read_aborted = true;
+                            break None;
+                        }
+                        Some(done) = inflight_futs.next(), if !inflight_futs.is_empty() => {
+                            inflight_bytes = inflight_bytes.saturating_sub(done.pkt_cost);
+                            if !handle_rpc_done(
+                                done,
+                                &mut useful_rx_seen,
+                                &pool_opt,
+                                effective_dc,
+                                net_gen,
+                                &base_domain,
+                                stats,
+                                &reply_tx,
+                                &session_cancel,
+                            ).await {
+                                read_aborted = true;
+                                break None;
+                            }
+                        }
+                        res = &mut read_fut => break Some(res),
+                    }
+                }
+            };
+
+            if let Some(res) = chunk_res {
                 match res {
-                    Ok(mut d) if !d.is_empty() => {
+                    Ok(ClientReadChunk::Plain(n)) => {
+                        stats.bytes_up.fetch_add(n as i64, Ordering::Relaxed);
+                        bytes_up_stat.fetch_add(n as i64, Ordering::Relaxed);
+                        clt_dec.xor(&mut read_buf[..n]);
+                        reader.push(&read_buf[..n]);
+                        match reader.drain_packets() {
+                            Ok(packets) => pending_pkts.extend(packets),
+                            Err(reason) => {
+                                crate::ldebug!("H2 bridge PacketReader rejected {}: {}", domain_owned, reason);
+                                session_cancel.cancel();
+                                read_aborted = true;
+                            }
+                        }
+                    }
+                    Ok(ClientReadChunk::Tls(mut d)) => {
                         let n = d.len() as i64;
                         stats.bytes_up.fetch_add(n, Ordering::Relaxed);
                         bytes_up_stat.fetch_add(n, Ordering::Relaxed);
                         clt_dec.xor(&mut d);
                         reader.push(&d);
+                        match reader.drain_packets() {
+                            Ok(packets) => pending_pkts.extend(packets),
+                            Err(reason) => {
+                                crate::ldebug!("H2 bridge PacketReader rejected {}: {}", domain_owned, reason);
+                                session_cancel.cancel();
+                                read_aborted = true;
+                            }
+                        }
                     }
-                    Ok(_) => {
+                    Ok(ClientReadChunk::Eof) => {
                         read_eof = true;
                     }
-                    Err(_) => break,
-                }
-            } else {
-                let res = tokio::select! {
-                    _ = session_cancel.cancelled() => break,
-                    r = c_read.read(&mut read_buf) => r,
-                };
-                match res {
-                    Ok(0) => {
-                        read_eof = true;
+                    Err(_) => {
+                        read_aborted = true;
                     }
-                    Ok(n) => {
-                        stats.bytes_up.fetch_add(n as i64, Ordering::Relaxed);
-                        bytes_up_stat.fetch_add(n as i64, Ordering::Relaxed);
-                        clt_dec.xor(&mut read_buf[..n]);
-                        reader.push(&read_buf[..n]);
-                    }
-                    Err(_) => break,
                 }
             }
+        }
 
-            match reader.drain_packets() {
-                Ok(packets) => {
-                    for pkt in packets {
-                        let cost = pkt.len().clamp(1, MAX_CHANNEL_INFLIGHT_BYTES) as u32;
-                        let Ok(byte_permit) = byte_budget.clone().acquire_many_owned(cost).await else {
-                            session_cancel.cancel();
-                            break;
-                        };
-                        let Ok(req_permit) = channel_permits.clone().acquire_owned().await else {
-                            session_cancel.cancel();
-                            break;
-                        };
-
-                        inflight_count.fetch_add(1, Ordering::AcqRel);
-                        let lane_slot_c = lane_slot.clone();
-                        let reply_tx_c = reply_tx.clone();
-                        let cancel_c = session_cancel.clone();
-                        let done_c = inflight_done.clone();
-                        let count_c = inflight_count.clone();
-                        let rx_seen_c = useful_rx_seen.clone();
-                        let pool_c = pool_opt.clone();
-                        let base_dom_c = base_domain.clone();
-
-                        tokio::spawn(async move {
-                            let _req_permit = req_permit;
-                            let _byte_permit = byte_permit;
-
-                            let mut lane_cur = { lane_slot_c.lock().await.clone() };
-                            let rpc_res = send_rpc_with_replay(&mut lane_cur, &pkt, scope, &cancel_c).await;
-                            {
-                                let mut slot = lane_slot_c.lock().await;
-                                if !Arc::ptr_eq(&*slot, &lane_cur) && lane_cur.is_alive() {
-                                    *slot = lane_cur.clone();
-                                }
-                            }
-
-                            match rpc_res {
-                                Ok(resp) => {
-                                    if !resp.is_empty() {
-                                        if !rx_seen_c.swap(true, Ordering::Relaxed) {
-                                            if let Some(ref pool) = pool_c {
-                                                pool.record_useful_rx(effective_dc, true);
-                                            }
-                                            if !base_dom_c.is_empty() {
-                                                BALANCER.write().record_useful_success(
-                                                    net_gen,
-                                                    effective_dc,
-                                                    true,
-                                                    &base_dom_c,
-                                                );
-                                            }
-                                        }
-                                        if reply_tx_c.send(resp).await.is_err() {
-                                            cancel_c.cancel();
-                                        }
-                                    }
-                                }
-                                Err(err) => {
-                                    crate::ldebug!("H2 /api RPC failed: {}", err);
-                                    stats.ws_errors.fetch_add(1, Ordering::Relaxed);
-                                    if !base_dom_c.is_empty() {
-                                        BALANCER.write().record_failure(
-                                            net_gen,
-                                            effective_dc,
-                                            true,
-                                            &base_dom_c,
-                                        );
-                                    }
-                                    cancel_c.cancel();
-                                }
-                            }
-
-                            if count_c.fetch_sub(1, Ordering::AcqRel) == 1 {
-                                done_c.notify_waiters();
-                            }
-                        });
+        if read_eof && !read_aborted {
+            // Drain queued packets and in-flight H2 POST responses before closing reply writer.
+            while !session_cancel.is_cancelled()
+                && (!pending_pkts.is_empty() || !inflight_futs.is_empty())
+            {
+                while let Some(front_len) = pending_pkts.front().map(|p| p.len()) {
+                    let pkt_cost = front_len.clamp(1, MAX_CHANNEL_INFLIGHT_BYTES);
+                    if inflight_futs.len() >= max_channel_inflight_reqs()
+                        || (inflight_bytes > 0
+                            && inflight_bytes + pkt_cost > MAX_CHANNEL_INFLIGHT_BYTES)
+                    {
+                        break;
+                    }
+                    if let Some(pkt) = pending_pkts.pop_front() {
+                        inflight_bytes += pkt_cost;
+                        inflight_futs.push(run_h2_rpc_task(
+                            lane_slot.clone(),
+                            pkt,
+                            pkt_cost,
+                            scope,
+                            session_cancel.clone(),
+                        ));
                     }
                 }
-                Err(reason) => {
-                    crate::ldebug!("H2 bridge PacketReader rejected {}: {}", domain_owned, reason);
-                    session_cancel.cancel();
+                if inflight_futs.is_empty() {
                     break;
                 }
-            }
-
-            if read_eof {
-                // Drain in-flight H2 POST responses before closing client reply writer.
-                while inflight_count.load(Ordering::Acquire) > 0 && !session_cancel.is_cancelled() {
-                    tokio::select! {
-                        _ = session_cancel.cancelled() => break,
-                        _ = inflight_done.notified() => {}
+                tokio::select! {
+                    _ = session_cancel.cancelled() => break,
+                    Some(done) = inflight_futs.next() => {
+                        inflight_bytes = inflight_bytes.saturating_sub(done.pkt_cost);
+                        if !handle_rpc_done(
+                            done,
+                            &mut useful_rx_seen,
+                            &pool_opt,
+                            effective_dc,
+                            net_gen,
+                            &base_domain,
+                            stats,
+                            &reply_tx,
+                            &session_cancel,
+                        ).await {
+                            break;
+                        }
                     }
                 }
-                break;
             }
         }
 
@@ -1374,5 +1605,124 @@ mod tests {
         assert_eq!(r3.unwrap(), Vec::<u8>::new());
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn h2_bridge_futures_unordered_runs_concurrent_rpcs_and_drains_on_eof() {
+        let h2_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let h2_addr = h2_listener.local_addr().unwrap();
+
+        let srv_task = tokio::spawn(async move {
+            let (sock, _) = h2_listener.accept().await.unwrap();
+            let mut conn = h2::server::handshake(sock).await.unwrap();
+            let mut seq = 0usize;
+            while let Some(Ok((mut req, mut respond))) = conn.accept().await {
+                seq += 1;
+                tokio::spawn(async move {
+                    let mut body_bytes = Vec::new();
+                    while let Some(Ok(chunk)) = req.body_mut().data().await {
+                        let _ = req.body_mut().flow_control().release_capacity(chunk.len());
+                        body_bytes.extend_from_slice(&chunk);
+                    }
+                    // Delay the first stream so streams 2 and 3 prove concurrent completion
+                    // before clean client EOF drains everything.
+                    if seq == 1 {
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                    }
+                    let reply: Vec<u8> = body_bytes.iter().map(|b| b ^ 0xAA).collect();
+                    let resp = http::Response::builder().status(200).body(()).unwrap();
+                    let mut send = respond.send_response(resp, false).unwrap();
+                    let _ = send.send_data(Bytes::from(reply), true);
+                });
+            }
+        });
+
+        let client_tcp = TcpStream::connect(h2_addr).await.unwrap();
+        let lane = handshake_h2_transport(
+            client_tcp,
+            4,
+            "example.com",
+            "kws4.example.com",
+            h2_addr.ip(),
+            current_generation(),
+        )
+        .await
+        .unwrap();
+
+        let cli_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cli_addr = cli_listener.local_addr().unwrap();
+        let (cli_res, bridge_res) = tokio::join!(TcpStream::connect(cli_addr), cli_listener.accept());
+        let mut client_sock = cli_res.unwrap();
+        let (bridge_sock, _) = bridge_res.unwrap();
+
+        let mut init_head = [0x11u8; 64];
+        init_head[8..56].copy_from_slice(&(0..48u8).collect::<Vec<u8>>());
+
+        let mut cli_tx_enc = new_aes_ctr(&init_head[8..40], &init_head[40..56]);
+        let mut skip = [0u8; 64];
+        cli_tx_enc.xor(&mut skip);
+
+        let mut rev = [0u8; 48];
+        for i in 0..48 {
+            rev[i] = init_head[8 + 47 - i];
+        }
+        let mut cli_rx_dec = new_aes_ctr(&rev[..32], &rev[32..]);
+
+        let cancel = CancellationToken::new();
+        let cancel_bridge = cancel.clone();
+        let bridge_handle = tokio::spawn(async move {
+            bridge_socks5(
+                bridge_sock,
+                lane,
+                "kws4.example.com",
+                4,
+                0xEEEEEEEE,
+                init_head,
+                Vec::new(),
+                cancel_bridge,
+                &crate::config::STATS,
+            )
+            .await;
+        });
+
+        let payloads = [vec![0x1Au8; 56], vec![0x2Bu8; 56], vec![0x3Cu8; 56]];
+        let mut burst = Vec::new();
+        for p in &payloads {
+            burst.extend_from_slice(&(p.len() as u32).to_le_bytes());
+            burst.extend_from_slice(p);
+        }
+        cli_tx_enc.xor(&mut burst);
+        client_sock.write_all(&burst).await.unwrap();
+        // Close write side right away while request #1 is still delayed inside server.
+        client_sock.shutdown().await.unwrap();
+
+        let mut replies = Vec::new();
+        for _ in 0..3 {
+            let mut hdr = [0u8; 4];
+            tokio::time::timeout(Duration::from_secs(3), client_sock.read_exact(&mut hdr))
+                .await
+                .unwrap()
+                .unwrap();
+            cli_rx_dec.xor(&mut hdr);
+            let len = u32::from_le_bytes(hdr) as usize;
+            let mut body = vec![0u8; len];
+            client_sock.read_exact(&mut body).await.unwrap();
+            cli_rx_dec.xor(&mut body);
+            replies.push(body);
+        }
+
+        // First completed reply must come from un-delayed packet #2/#3 while #1 arrived last.
+        assert_ne!(replies[0], payloads[0].iter().map(|b| b ^ 0xAA).collect::<Vec<u8>>());
+        assert_eq!(replies.len(), 3);
+        for p in &payloads {
+            let expected: Vec<u8> = p.iter().map(|b| b ^ 0xAA).collect();
+            assert!(replies.contains(&expected));
+        }
+
+        tokio::time::timeout(Duration::from_secs(3), bridge_handle)
+            .await
+            .unwrap()
+            .unwrap();
+        srv_task.abort();
     }
 }

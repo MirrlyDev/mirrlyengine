@@ -1,6 +1,6 @@
 use once_cell::sync::Lazy;
-use parking_lot::RwLock;
-use std::collections::HashMap;
+use parking_lot::{Mutex, RwLock};
+use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -63,16 +63,15 @@ pub const DEFAULT_MTPROTO_STANDBY_PER_ACTIVE_SLOT: i32 = 2;
 
 /// Profile-aware absolute idle timeout for active bridges.
 /// Data idle != dead: a flow with active transport health (PONG frames / TCP keepalive)
-/// remains open across long idle pauses (10+ minutes). This absolute ceiling retires
-/// completely abandoned flows after 15–30 minutes to prevent resource leaks.
+/// remains open across idle pauses up to 15 minutes without prematurely closing active
+/// sessions, while capping resource leaks on abandoned flows.
 pub fn profile_aware_absolute_idle_timeout() -> Duration {
-    let profile = crate::network_profile::get_profile();
-    match (profile.power_save_mode, profile.screen_on, profile.is_constrained()) {
-        (true, _, _) => Duration::from_secs(30 * 60),        // 30 min in power save
-        (false, false, _) => Duration::from_secs(30 * 60),    // 30 min screen off
-        (false, true, true) => Duration::from_secs(15 * 60),   // 15 min active cellular / metered
-        (false, true, false) => Duration::from_secs(30 * 60),  // 30 min active broadband Wi-Fi
-    }
+    let _ = (
+        is_power_save_mode(),
+        is_screen_on(),
+        crate::network_profile::is_constrained_fast(),
+    );
+    Duration::from_secs(15 * 60)
 }
 
 /// Helper struct representing a bounded range [min .. max] for adaptive network calibration.
@@ -102,20 +101,24 @@ pub const DIAL_TIMEOUT_MOBILE_RANGE_MS: AdaptiveRange<u64> = AdaptiveRange::new(
 pub const HAPPY_EYEBALLS_RANGE_MS: AdaptiveRange<u64> = AdaptiveRange::new(80, 800);
 
 /// Adaptive establishment and background concurrency budgets.
-/// Calibrated against current network profile: RTT, jitter, downlink throughput, and power state.
+/// Calibrated against current network profile: RTT, jitter, downlink throughput, power state, and thermal QoS.
 pub fn adaptive_establishment_budget(is_mobile: bool) -> (usize, usize) {
-    let profile = crate::network_profile::get_profile();
-    let rtt = profile.transport_sli.smoothed_rtt_ms;
-    let jitter = profile.transport_sli.jitter_ms;
-    let down_kbps = if profile.transport_sli.downstream_bps > 0 {
-        profile.transport_sli.downstream_bps / 1000
-    } else {
-        profile.estimated_down_kbps as u64
-    };
-    let is_congested = profile.congested || (rtt > 600) || (jitter > 300);
-    let power_save = profile.power_save_mode;
+    let qos = get_battery_qos_level();
+    if qos >= 2 {
+        // Severe thermal/drain protection: allow minimal user-flow dials and halt background prewarms.
+        return (if is_mobile { 1 } else { 2 }, 0);
+    }
 
-    if is_mobile {
+    let (rtt, jitter, downstream_bps, est_down_kbps) = crate::network_profile::sli_metrics_fast();
+    let down_kbps = if downstream_bps > 0 {
+        downstream_bps / 1000
+    } else {
+        est_down_kbps as u64
+    };
+    let is_congested = crate::network_profile::is_congested_fast() || (rtt > 600) || (jitter > 300);
+    let power_save = is_power_save_mode();
+
+    let (est, bg) = if is_mobile {
         let est = if power_save || is_congested {
             2
         } else if rtt > 0 && rtt < 100 && down_kbps > 20_000 {
@@ -142,14 +145,21 @@ pub fn adaptive_establishment_budget(is_mobile: bool) -> (usize, usize) {
         };
         let bg = if power_save || is_congested { 2 } else if est >= 10 { 4 } else { 3 };
         (ESTABLISHMENT_BUDGET_WIFI_RANGE.clamp(est), BACKGROUND_BUDGET_WIFI_RANGE.clamp(bg))
+    };
+
+    if qos == 1 {
+        (
+            est.min(if is_mobile { 3 } else { 5 }),
+            bg.min(if is_mobile { 1 } else { 2 }),
+        )
+    } else {
+        (est, bg)
     }
 }
 
 /// Adaptive dial phase timeout calibrated to radio channel characteristics.
 pub fn adaptive_dial_timeout(is_mobile: bool) -> Duration {
-    let profile = crate::network_profile::get_profile();
-    let rtt = profile.transport_sli.smoothed_rtt_ms;
-    let jitter = profile.transport_sli.jitter_ms;
+    let (rtt, jitter, _, _) = crate::network_profile::sli_metrics_fast();
 
     if is_mobile {
         let base_ms = if rtt > 0 {
@@ -174,25 +184,24 @@ pub fn adaptive_parallel_socket_limit() -> usize {
     if qos >= 2 {
         return 1;
     }
-    let profile = crate::network_profile::get_profile();
-    let rtt = profile.transport_sli.smoothed_rtt_ms;
-    let jitter = profile.transport_sli.jitter_ms;
-    let base = if profile.is_constrained() {
-        if profile.power_save_mode || profile.congested || rtt > 500 || jitter > 250 {
+    let (rtt, jitter, _, _) = crate::network_profile::sli_metrics_fast();
+    let constrained = crate::network_profile::is_constrained_fast();
+    let congested = crate::network_profile::is_congested_fast();
+    let power_save = is_power_save_mode();
+    let base = if constrained {
+        if power_save || congested || rtt > 500 || jitter > 250 {
             2
         } else if rtt > 0 && rtt < 100 {
             4
         } else {
             3
         }
+    } else if congested || power_save {
+        4
+    } else if rtt > 0 && rtt < 50 {
+        8
     } else {
-        if profile.congested || profile.power_save_mode {
-            4
-        } else if rtt > 0 && rtt < 50 {
-            8
-        } else {
-            6
-        }
+        6
     };
     if qos == 1 {
         base.min(2)
@@ -203,12 +212,11 @@ pub fn adaptive_parallel_socket_limit() -> usize {
 
 /// Adaptive WebSocket pool connect timeout in seconds.
 pub fn adaptive_ws_connect_timeout() -> f64 {
-    let profile = crate::network_profile::get_profile();
-    let rtt = profile.transport_sli.smoothed_rtt_ms;
-    let jitter = profile.transport_sli.jitter_ms;
+    let (rtt, jitter, _, _) = crate::network_profile::sli_metrics_fast();
+    let constrained = crate::network_profile::is_constrained_fast();
     let secs = if rtt > 0 {
         ((rtt as f64) * 4.0 + (jitter as f64) * 2.0 + 3000.0) / 1000.0
-    } else if profile.is_constrained() {
+    } else if constrained {
         10.0
     } else {
         8.0
@@ -277,6 +285,8 @@ pub struct SocketBufferStatus {
     pub last_os_send_bytes: i32,
     pub sockets_configured_total: u64,
     pub autotune_baseline: bool,
+    #[serde(default)]
+    pub effective_max_ceiling: i32,
 }
 
 pub fn get_socket_buffer_status() -> SocketBufferStatus {
@@ -294,6 +304,7 @@ pub fn get_socket_buffer_status() -> SocketBufferStatus {
         last_os_send_bytes: LAST_OS_SEND_BUF.load(Ordering::Relaxed),
         sockets_configured_total: SOCKETS_CONFIGURED_TOTAL.load(Ordering::Relaxed),
         autotune_baseline: autotune,
+        effective_max_ceiling: max_socket_buffer(),
     }
 }
 
@@ -496,11 +507,247 @@ pub static ZOMBIE_POOL_MAX_AGE_SECS: AtomicU64 = AtomicU64::new(0);
 
 /// 0 = NONE (full speed), 1 = MODERATE (balanced thermal/battery cooldown), 2 = SEVERE (aggressive cooling).
 pub static BATTERY_QOS_LEVEL: AtomicI32 = AtomicI32::new(0);
+pub static RUNTIME_THERMAL_QOS_LEVEL: AtomicI32 = AtomicI32::new(0);
+pub static RUNTIME_THERMAL_REASON_CODE: AtomicU8 = AtomicU8::new(0);
 pub static DEVICE_THERMAL_STATUS: AtomicI32 = AtomicI32::new(0);
 pub static DEVICE_TEMP_TENTHS_C: AtomicI32 = AtomicI32::new(0);
 pub static DEVICE_CURRENT_NOW_MA: AtomicI32 = AtomicI32::new(0);
 pub static DEVICE_HEAT_RATE_TENTHS_PER_MIN: AtomicI32 = AtomicI32::new(0);
 pub static DEVICE_IS_CHARGING: AtomicBool = AtomicBool::new(false);
+
+const QOS_REASON_OK: u8 = 0;
+const QOS_REASON_THERMAL_MODERATE: u8 = 1;
+const QOS_REASON_THERMAL_SEVERE: u8 = 2;
+const QOS_REASON_THERMAL_CRITICAL: u8 = 3;
+const QOS_REASON_HEATING_SLOPE: u8 = 4;
+const QOS_REASON_HIGH_DRAIN: u8 = 5;
+const QOS_REASON_DRAIN_SEVERE: u8 = 6;
+
+#[inline]
+fn qos_reason_str(code: u8) -> &'static str {
+    match code {
+        QOS_REASON_THERMAL_MODERATE => "thermal_moderate",
+        QOS_REASON_THERMAL_SEVERE => "thermal_severe",
+        QOS_REASON_THERMAL_CRITICAL => "thermal_critical",
+        QOS_REASON_HEATING_SLOPE => "heating_slope",
+        QOS_REASON_HIGH_DRAIN => "high_drain",
+        QOS_REASON_DRAIN_SEVERE => "drain_severe",
+        _ => "thermal_ok",
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ThermalWindowPoint {
+    elapsed_ms: u64,
+    temp_tenths_c: i32,
+    discharge_ma: i32,
+}
+
+/// Deterministic sliding-window thermal and battery-drain evaluator with 60s de-escalation hysteresis.
+pub struct RuntimeThermalEvaluator {
+    anchor: Instant,
+    window: VecDeque<ThermalWindowPoint>,
+    current_level: i32,
+    current_reason_code: u8,
+    last_severe_ms: u64,
+    last_elevated_ms: u64,
+}
+
+impl Default for RuntimeThermalEvaluator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RuntimeThermalEvaluator {
+    pub fn new() -> Self {
+        Self {
+            anchor: Instant::now(),
+            window: VecDeque::with_capacity(16),
+            current_level: 0,
+            current_reason_code: QOS_REASON_OK,
+            last_severe_ms: 0,
+            last_elevated_ms: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.window.clear();
+        self.current_level = 0;
+        self.current_reason_code = QOS_REASON_OK;
+        self.last_severe_ms = 0;
+        self.last_elevated_ms = 0;
+    }
+
+    pub fn evaluate_sample(
+        &mut self,
+        thermal_status: i32,
+        temp_tenths_c: i32,
+        current_now_ma: i32,
+        host_heat_rate_tenths_per_min: i32,
+        is_charging: bool,
+    ) -> (i32, u8) {
+        let elapsed_ms = self.anchor.elapsed().as_millis() as u64;
+        self.evaluate_sample_at(
+            elapsed_ms,
+            thermal_status,
+            temp_tenths_c,
+            current_now_ma,
+            host_heat_rate_tenths_per_min,
+            is_charging,
+        )
+    }
+
+    pub fn evaluate_sample_at(
+        &mut self,
+        elapsed_ms: u64,
+        thermal_status: i32,
+        temp_tenths_c: i32,
+        current_now_ma: i32,
+        host_heat_rate_tenths_per_min: i32,
+        is_charging: bool,
+    ) -> (i32, u8) {
+        const WINDOW_MS: u64 = 60_000;
+        const MIN_SLOPE_ELAPSED_MS: u64 = 15_000;
+        const HYSTERESIS_MS: u64 = 60_000;
+
+        let clean_discharge = if is_charging { 0 } else { current_now_ma.max(0) };
+        if let Some(last) = self.window.back() {
+            if elapsed_ms < last.elapsed_ms {
+                self.window.clear();
+            }
+        }
+        if temp_tenths_c > 0 || clean_discharge > 0 {
+            self.window.push_back(ThermalWindowPoint {
+                elapsed_ms,
+                temp_tenths_c,
+                discharge_ma: clean_discharge,
+            });
+        }
+        while self.window.len() > 16
+            || self
+                .window
+                .front()
+                .is_some_and(|pt| elapsed_ms.saturating_sub(pt.elapsed_ms) > WINDOW_MS)
+        {
+            self.window.pop_front();
+        }
+
+        let mut measured_slope = 0i32;
+        if temp_tenths_c > 0 && self.window.len() >= 2 {
+            if let Some(oldest) = self.window.iter().find(|pt| pt.temp_tenths_c > 0) {
+                let dt = elapsed_ms.saturating_sub(oldest.elapsed_ms);
+                if dt >= MIN_SLOPE_ELAPSED_MS {
+                    measured_slope = (((temp_tenths_c - oldest.temp_tenths_c) as i64 * 60_000)
+                        / dt as i64) as i32;
+                }
+            }
+        }
+        let effective_slope = measured_slope.max(host_heat_rate_tenths_per_min);
+
+        let avg_discharge = if is_charging {
+            0
+        } else {
+            let mut sum = 0i64;
+            let mut cnt = 0i64;
+            for pt in &self.window {
+                if pt.discharge_ma > 0 {
+                    sum += pt.discharge_ma as i64;
+                    cnt += 1;
+                }
+            }
+            if cnt > 0 {
+                (sum / cnt) as i32
+            } else {
+                clean_discharge
+            }
+        };
+
+        // Fast-charging dual/single-cell phones naturally warm PMIC/battery sensors by +2 C
+        // while thermal_status stays nominal; allow soft +2.0 C headroom on charger unless OS
+        // reports real throttling or battery crosses 44.0 C.
+        let soft_charge_margin = if is_charging { 20 } else { 0 };
+        let (raw_level, raw_reason) =
+            if thermal_status >= 4 || temp_tenths_c >= 430 + soft_charge_margin {
+                (2, QOS_REASON_THERMAL_CRITICAL)
+            } else if thermal_status >= 3 || temp_tenths_c >= 420 + soft_charge_margin {
+                (2, QOS_REASON_THERMAL_SEVERE)
+            } else if effective_slope >= 25 && temp_tenths_c >= 380 + soft_charge_margin {
+                (2, QOS_REASON_HEATING_SLOPE)
+            } else if !is_charging && avg_discharge >= 1400 {
+                (2, QOS_REASON_DRAIN_SEVERE)
+            } else if thermal_status >= 2 || temp_tenths_c >= 390 + soft_charge_margin {
+                (1, QOS_REASON_THERMAL_MODERATE)
+            } else if effective_slope >= 12 && temp_tenths_c >= 360 + soft_charge_margin {
+                (1, QOS_REASON_HEATING_SLOPE)
+            } else if !is_charging && avg_discharge >= 900 {
+                (1, QOS_REASON_HIGH_DRAIN)
+            } else {
+                (0, QOS_REASON_OK)
+            };
+
+        let below_severe_cooldown = thermal_status < 3
+            && temp_tenths_c <= 405 + soft_charge_margin
+            && (is_charging || avg_discharge <= 1200)
+            && effective_slope < 20;
+        let below_moderate_cooldown = thermal_status <= 1
+            && temp_tenths_c <= 375 + soft_charge_margin
+            && (is_charging || avg_discharge <= 700)
+            && effective_slope < 10;
+
+        if raw_level > self.current_level {
+            self.current_level = raw_level;
+            self.current_reason_code = raw_reason;
+            self.last_elevated_ms = elapsed_ms;
+            if raw_level >= 2 {
+                self.last_severe_ms = elapsed_ms;
+            }
+        } else if raw_level == self.current_level {
+            if raw_level > 0 {
+                self.current_reason_code = raw_reason;
+                self.last_elevated_ms = elapsed_ms;
+                if raw_level >= 2 {
+                    self.last_severe_ms = elapsed_ms;
+                }
+            } else {
+                self.current_reason_code = QOS_REASON_OK;
+            }
+        } else if self.current_level == 2 {
+            if !below_severe_cooldown {
+                self.last_severe_ms = elapsed_ms;
+                self.last_elevated_ms = elapsed_ms;
+            } else if elapsed_ms.saturating_sub(self.last_severe_ms) >= HYSTERESIS_MS {
+                if raw_level == 0
+                    && below_moderate_cooldown
+                    && elapsed_ms.saturating_sub(self.last_elevated_ms) >= HYSTERESIS_MS
+                {
+                    self.current_level = 0;
+                    self.current_reason_code = QOS_REASON_OK;
+                } else {
+                    self.current_level = 1;
+                    self.current_reason_code = if raw_level == 1 {
+                        raw_reason
+                    } else {
+                        QOS_REASON_THERMAL_MODERATE
+                    };
+                    self.last_elevated_ms = elapsed_ms;
+                }
+            }
+        } else if self.current_level == 1 {
+            if !below_moderate_cooldown {
+                self.last_elevated_ms = elapsed_ms;
+            } else if elapsed_ms.saturating_sub(self.last_elevated_ms) >= HYSTERESIS_MS {
+                self.current_level = 0;
+                self.current_reason_code = QOS_REASON_OK;
+            }
+        }
+
+        (self.current_level, self.current_reason_code)
+    }
+}
+
+static RUNTIME_THERMAL_EVALUATOR: Lazy<Mutex<RuntimeThermalEvaluator>> =
+    Lazy::new(|| Mutex::new(RuntimeThermalEvaluator::new()));
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DevicePowerTelemetry {
@@ -513,12 +760,31 @@ pub struct DevicePowerTelemetry {
 
 #[inline]
 pub fn get_battery_qos_level() -> i32 {
-    BATTERY_QOS_LEVEL.load(Ordering::Relaxed).clamp(0, 2)
+    let host = BATTERY_QOS_LEVEL.load(Ordering::Relaxed);
+    let runtime = RUNTIME_THERMAL_QOS_LEVEL.load(Ordering::Relaxed);
+    host.max(runtime).clamp(0, 2)
+}
+
+#[inline]
+pub fn get_effective_qos_reason() -> &'static str {
+    let host = BATTERY_QOS_LEVEL.load(Ordering::Relaxed).clamp(0, 2);
+    let runtime = RUNTIME_THERMAL_QOS_LEVEL.load(Ordering::Relaxed).clamp(0, 2);
+    if runtime > 0 && runtime >= host {
+        qos_reason_str(RUNTIME_THERMAL_REASON_CODE.load(Ordering::Relaxed))
+    } else if host > 0 {
+        "host_qos"
+    } else {
+        "thermal_ok"
+    }
 }
 
 #[inline]
 pub fn set_battery_qos_level(level: i32) {
+    let prev = get_battery_qos_level();
     BATTERY_QOS_LEVEL.store(level.clamp(0, 2), Ordering::Release);
+    if get_battery_qos_level() != prev {
+        POWER_STATE_NOTIFY.notify_waiters();
+    }
 }
 
 #[inline]
@@ -529,11 +795,37 @@ pub fn set_device_power_telemetry(
     heat_rate_tenths_per_min: i32,
     is_charging: bool,
 ) {
-    DEVICE_THERMAL_STATUS.store(thermal_status.clamp(0, 6), Ordering::Release);
-    DEVICE_TEMP_TENTHS_C.store(temp_tenths_c.clamp(-400, 1200), Ordering::Release);
-    DEVICE_CURRENT_NOW_MA.store(current_now_ma.clamp(-10_000, 20_000), Ordering::Release);
-    DEVICE_HEAT_RATE_TENTHS_PER_MIN.store(heat_rate_tenths_per_min.clamp(-500, 500), Ordering::Release);
+    let prev = get_battery_qos_level();
+    let th = thermal_status.clamp(0, 6);
+    let temp = temp_tenths_c.clamp(-400, 1200);
+    let curr = current_now_ma.clamp(-10_000, 20_000);
+    let slope = heat_rate_tenths_per_min.clamp(-500, 500);
+    DEVICE_THERMAL_STATUS.store(th, Ordering::Release);
+    DEVICE_TEMP_TENTHS_C.store(temp, Ordering::Release);
+    DEVICE_CURRENT_NOW_MA.store(curr, Ordering::Release);
+    DEVICE_HEAT_RATE_TENTHS_PER_MIN.store(slope, Ordering::Release);
     DEVICE_IS_CHARGING.store(is_charging, Ordering::Release);
+
+    let (auto_qos, reason_code) =
+        RUNTIME_THERMAL_EVALUATOR
+            .lock()
+            .evaluate_sample(th, temp, curr, slope, is_charging);
+    RUNTIME_THERMAL_QOS_LEVEL.store(auto_qos, Ordering::Release);
+    RUNTIME_THERMAL_REASON_CODE.store(reason_code, Ordering::Release);
+    if get_battery_qos_level() != prev {
+        POWER_STATE_NOTIFY.notify_waiters();
+    }
+}
+
+pub fn reset_runtime_thermal_state() {
+    RUNTIME_THERMAL_EVALUATOR.lock().reset();
+    RUNTIME_THERMAL_QOS_LEVEL.store(0, Ordering::Release);
+    RUNTIME_THERMAL_REASON_CODE.store(QOS_REASON_OK, Ordering::Release);
+    DEVICE_THERMAL_STATUS.store(0, Ordering::Release);
+    DEVICE_TEMP_TENTHS_C.store(0, Ordering::Release);
+    DEVICE_CURRENT_NOW_MA.store(0, Ordering::Release);
+    DEVICE_HEAT_RATE_TENTHS_PER_MIN.store(0, Ordering::Release);
+    DEVICE_IS_CHARGING.store(false, Ordering::Release);
 }
 
 #[inline]
@@ -1663,6 +1955,30 @@ impl Drop for MobileNetworkTestGuard {
 }
 
 #[cfg(test)]
+pub(crate) struct ZombiePoolMaxAgeTestGuard {
+    _lock: parking_lot::MutexGuard<'static, ()>,
+    prev: u64,
+}
+
+#[cfg(test)]
+impl ZombiePoolMaxAgeTestGuard {
+    pub(crate) fn set(secs: u64) -> Self {
+        static LOCK: Lazy<parking_lot::Mutex<()>> = Lazy::new(|| parking_lot::Mutex::new(()));
+        let lock = LOCK.lock();
+        let prev = ZOMBIE_POOL_MAX_AGE_SECS.load(Ordering::Acquire);
+        set_zombie_pool_max_age_secs(secs);
+        Self { _lock: lock, prev }
+    }
+}
+
+#[cfg(test)]
+impl Drop for ZombiePoolMaxAgeTestGuard {
+    fn drop(&mut self) {
+        set_zombie_pool_max_age_secs(self.prev);
+    }
+}
+
+#[cfg(test)]
 mod secret_tests {
     use super::*;
 
@@ -1935,6 +2251,73 @@ mod flowseal_per_dc_tests {
         assert_eq!(
             get_flowseal_pinned_domain(4, true).as_deref(),
             Some("custom.cdn.example")
+        );
+    }
+}
+
+#[cfg(test)]
+mod runtime_thermal_qos_tests {
+    use super::*;
+
+    #[test]
+    fn thermal_evaluator_escalates_ignores_charging_and_enforces_60s_hysteresis() {
+        let mut eval = RuntimeThermalEvaluator::new();
+
+        // Normal cool operation stays level 0.
+        assert_eq!(eval.evaluate_sample_at(0, 0, 330, 400, 0, false), (0, QOS_REASON_OK));
+
+        // Charging current spike must never trigger battery drain throttling.
+        assert_eq!(
+            eval.evaluate_sample_at(10_000, 0, 340, 2200, 0, true),
+            (0, QOS_REASON_OK)
+        );
+
+        // Sustained high discharge (>= 900 mA across 60s window) escalates to level 1.
+        assert_eq!(
+            eval.evaluate_sample_at(80_000, 0, 350, 1100, 0, false),
+            (1, QOS_REASON_HIGH_DRAIN)
+        );
+
+        // Moderate temp without severe slope stays at level 1 until severe slope threshold trips.
+        assert_eq!(
+            eval.evaluate_sample_at(95_000, 0, 355, 500, 0, false),
+            (1, QOS_REASON_HIGH_DRAIN)
+        );
+        let (lvl, reason) = eval.evaluate_sample_at(115_000, 0, 405, 500, 0, false);
+        assert_eq!(lvl, 2);
+        assert_eq!(reason, QOS_REASON_HEATING_SLOPE);
+
+        // Cooldown into moderate zone holds level 2 during 60s hysteresis, then steps 2 -> 1.
+        assert_eq!(eval.evaluate_sample_at(160_000, 2, 395, 200, 0, false).0, 2);
+        assert_eq!(eval.evaluate_sample_at(176_000, 2, 395, 200, 0, false).0, 1);
+
+        // Further cooldown below moderate thresholds holds level 1 for 60s, then drops 1 -> 0.
+        assert_eq!(eval.evaluate_sample_at(210_000, 0, 340, 200, 0, false).0, 1);
+        assert_eq!(eval.evaluate_sample_at(237_000, 0, 340, 200, 0, false), (0, QOS_REASON_OK));
+
+        // Critical temperature (>= 43.0C) or thermal_status >= 4 jumps straight to critical level 2.
+        assert_eq!(
+            eval.evaluate_sample_at(240_000, 4, 430, 100, 0, false),
+            (2, QOS_REASON_THERMAL_CRITICAL)
+        );
+    }
+
+    #[test]
+    fn fast_charge_margin_avoids_premature_severe_qos_without_thermal_status() {
+        let mut eval = RuntimeThermalEvaluator::new();
+        // While plugged into fast charger at 42.0 C and thermal_status=0, keep soft QoS 1
+        // instead of stalling throughput with QoS 2; critical >=44.0C still triggers QoS 2.
+        assert_eq!(
+            eval.evaluate_sample_at(0, 0, 420, 0, 0, true),
+            (1, QOS_REASON_THERMAL_MODERATE)
+        );
+        assert_eq!(
+            eval.evaluate_sample_at(10_000, 0, 445, 0, 0, true),
+            (2, QOS_REASON_THERMAL_SEVERE)
+        );
+        assert_eq!(
+            eval.evaluate_sample_at(20_000, 0, 450, 0, 0, true),
+            (2, QOS_REASON_THERMAL_CRITICAL)
         );
     }
 }

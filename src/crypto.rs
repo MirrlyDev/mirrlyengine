@@ -380,29 +380,167 @@ fn next_packet_len_slice(proto_type: i32, slice: &[u8]) -> i64 {
 // XOR mask (websocket frame masking)
 // ---------------------------------------------------------------------------
 
-pub fn xor_mask_in_place(data: &mut [u8], mask: &[u8]) {
-    let n = data.len();
-    if n == 0 {
-        return;
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn xor_mask_neon_aarch64(dst: *mut u8, n: usize, mask: [u8; 4]) {
+    use core::arch::aarch64::{uint8x16_t, veorq_u8, vld1q_u8, vst1q_u8};
+    let m16_bytes = [
+        mask[0], mask[1], mask[2], mask[3], mask[0], mask[1], mask[2], mask[3], mask[0],
+        mask[1], mask[2], mask[3], mask[0], mask[1], mask[2], mask[3],
+    ];
+    let mv: uint8x16_t = vld1q_u8(m16_bytes.as_ptr());
+    let mut i = 0usize;
+    while i + 64 <= n {
+        let p0 = dst.add(i);
+        let p1 = dst.add(i + 16);
+        let p2 = dst.add(i + 32);
+        let p3 = dst.add(i + 48);
+        vst1q_u8(p0, veorq_u8(vld1q_u8(p0), mv));
+        vst1q_u8(p1, veorq_u8(vld1q_u8(p1), mv));
+        vst1q_u8(p2, veorq_u8(vld1q_u8(p2), mv));
+        vst1q_u8(p3, veorq_u8(vld1q_u8(p3), mv));
+        i += 64;
     }
-    let mask8: u64 = (mask[0] as u64)
-        | ((mask[1] as u64) << 8)
-        | ((mask[2] as u64) << 16)
-        | ((mask[3] as u64) << 24)
-        | ((mask[0] as u64) << 32)
-        | ((mask[1] as u64) << 40)
-        | ((mask[2] as u64) << 48)
-        | ((mask[3] as u64) << 56);
+    while i + 16 <= n {
+        let p = dst.add(i);
+        vst1q_u8(p, veorq_u8(vld1q_u8(p), mv));
+        i += 16;
+    }
+    let slice = core::slice::from_raw_parts_mut(dst.add(i), n - i);
+    xor_mask_scalar_tail(slice, &mask, i);
+}
 
-    let mut i = 0;
-    while i + 8 <= n {
+#[inline]
+fn xor_mask_scalar_tail(data: &mut [u8], mask: &[u8; 4], offset: usize) {
+    let mut i = 0usize;
+    let rot = offset & 3;
+    let rm = [
+        mask[rot],
+        mask[(rot + 1) & 3],
+        mask[(rot + 2) & 3],
+        mask[(rot + 3) & 3],
+    ];
+    let mask8: u64 = (rm[0] as u64)
+        | ((rm[1] as u64) << 8)
+        | ((rm[2] as u64) << 16)
+        | ((rm[3] as u64) << 24)
+        | ((rm[0] as u64) << 32)
+        | ((rm[1] as u64) << 40)
+        | ((rm[2] as u64) << 48)
+        | ((rm[3] as u64) << 56);
+    while i + 8 <= data.len() {
         let v = LittleEndian::read_u64(&data[i..]);
         LittleEndian::write_u64(&mut data[i..], v ^ mask8);
         i += 8;
     }
-    while i < n {
-        data[i] ^= mask[i & 3];
+    while i < data.len() {
+        data[i] ^= rm[i & 3];
         i += 1;
+    }
+}
+
+pub fn xor_mask_in_place(data: &mut [u8], mask: &[u8]) {
+    let n = data.len();
+    if n == 0 || mask.len() < 4 {
+        return;
+    }
+    let m4 = [mask[0], mask[1], mask[2], mask[3]];
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        if n >= 16 {
+            unsafe {
+                xor_mask_neon_aarch64(data.as_mut_ptr(), n, m4);
+            }
+            return;
+        }
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let m16_bytes = [
+            m4[0], m4[1], m4[2], m4[3], m4[0], m4[1], m4[2], m4[3], m4[0], m4[1], m4[2], m4[3],
+            m4[0], m4[1], m4[2], m4[3],
+        ];
+        let mask16 = u128::from_ne_bytes(m16_bytes);
+        let mut i = 0usize;
+        while i + 16 <= n {
+            let chunk: &mut [u8; 16] = (&mut data[i..i + 16]).try_into().unwrap();
+            let v = u128::from_ne_bytes(*chunk);
+            *chunk = (v ^ mask16).to_ne_bytes();
+            i += 16;
+        }
+        if i < n {
+            xor_mask_scalar_tail(&mut data[i..], &m4, i);
+        }
+        return;
+    }
+
+    #[allow(unreachable_code)]
+    xor_mask_scalar_tail(data, &m4, 0);
+}
+
+/// Appends `data` to `out` while applying 4-byte WebSocket masking in a single memory pass.
+#[inline]
+pub fn append_xor_masked(out: &mut Vec<u8>, data: &[u8], mask: &[u8; 4]) {
+    let n = data.len();
+    if n == 0 {
+        return;
+    }
+    let m4 = *mask;
+    let start = out.len();
+    out.reserve(n);
+
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use core::arch::aarch64::{uint8x16_t, veorq_u8, vld1q_u8, vst1q_u8};
+        let m16_bytes = [
+            m4[0], m4[1], m4[2], m4[3], m4[0], m4[1], m4[2], m4[3], m4[0], m4[1], m4[2], m4[3],
+            m4[0], m4[1], m4[2], m4[3],
+        ];
+        let mv: uint8x16_t = vld1q_u8(m16_bytes.as_ptr());
+        let src = data.as_ptr();
+        let dst = out.as_mut_ptr().add(start);
+        let mut i = 0usize;
+        while i + 64 <= n {
+            vst1q_u8(dst.add(i), veorq_u8(vld1q_u8(src.add(i)), mv));
+            vst1q_u8(dst.add(i + 16), veorq_u8(vld1q_u8(src.add(i + 16)), mv));
+            vst1q_u8(dst.add(i + 32), veorq_u8(vld1q_u8(src.add(i + 32)), mv));
+            vst1q_u8(dst.add(i + 48), veorq_u8(vld1q_u8(src.add(i + 48)), mv));
+            i += 64;
+        }
+        while i + 16 <= n {
+            vst1q_u8(dst.add(i), veorq_u8(vld1q_u8(src.add(i)), mv));
+            i += 16;
+        }
+        while i < n {
+            *dst.add(i) = *src.add(i) ^ m4[i & 3];
+            i += 1;
+        }
+        out.set_len(start + n);
+        return;
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    unsafe {
+        let m16_bytes = [
+            m4[0], m4[1], m4[2], m4[3], m4[0], m4[1], m4[2], m4[3], m4[0], m4[1], m4[2], m4[3],
+            m4[0], m4[1], m4[2], m4[3],
+        ];
+        let mask16 = u128::from_ne_bytes(m16_bytes);
+        let src = data.as_ptr();
+        let dst = out.as_mut_ptr().add(start);
+        let mut i = 0usize;
+        while i + 16 <= n {
+            let v = core::ptr::read_unaligned(src.add(i) as *const u128);
+            core::ptr::write_unaligned(dst.add(i) as *mut u128, v ^ mask16);
+            i += 16;
+        }
+        while i < n {
+            *dst.add(i) = *src.add(i) ^ m4[i & 3];
+            i += 1;
+        }
+        out.set_len(start + n);
     }
 }
 
@@ -663,5 +801,29 @@ mod tests {
         let mut d2 = out_frames[1].clone();
         tg_server_side.xor(&mut d2);
         assert_eq!(d2, pkt2);
+    }
+
+    #[test]
+    fn test_xor_mask_and_append_single_pass_match_scalar() {
+        fn ref_mask(buf: &[u8], mask: &[u8; 4]) -> Vec<u8> {
+            buf.iter()
+                .enumerate()
+                .map(|(i, b)| b ^ mask[i & 3])
+                .collect()
+        }
+        let mask = [0x13u8, 0x57, 0x9B, 0xDF];
+        for &len in &[0usize, 1, 3, 7, 15, 16, 17, 31, 63, 64, 65, 129, 4099] {
+            let src: Vec<u8> = (0..len).map(|i| ((i * 37 + 11) & 0xFF) as u8).collect();
+            let expected = ref_mask(&src, &mask);
+
+            let mut in_place = src.clone();
+            xor_mask_in_place(&mut in_place, &mask);
+            assert_eq!(in_place, expected, "xor_mask_in_place len={len}");
+
+            let mut appended = vec![0xAA, 0xBB, 0xCC];
+            append_xor_masked(&mut appended, &src, &mask);
+            assert_eq!(&appended[..3], &[0xAA, 0xBB, 0xCC]);
+            assert_eq!(&appended[3..], expected.as_slice(), "append_xor_masked len={len}");
+        }
     }
 }

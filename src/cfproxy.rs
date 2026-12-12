@@ -1900,11 +1900,8 @@ pub fn log_cf_conn_error(msg: &str, err: &WsError) {
             return;
         }
     }
-    if is_http_status_error(err, 429) {
-        lwarn!("{}", msg);
-    } else {
-        lerror!("{}", msg);
-    }
+    // Race and Happy Eyeballs losers hit expected timeouts/resets; keep diagnostics in debug logs.
+    crate::ldebug!("{}", msg);
 }
 
 /// Unified Flowseal Anycast CDN candidate selector shared by MTProto (`WsPool` + Happy Eyeballs)

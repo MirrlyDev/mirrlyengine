@@ -19,6 +19,28 @@ pub async fn bounded_io<F: Future>(
     cancel: &CancellationToken,
     timeout: Duration,
 ) -> std::io::Result<F::Output> {
+    if cancel.is_cancelled() {
+        return Err(std::io::ErrorKind::Interrupted.into());
+    }
+    let mut future = std::pin::pin!(future);
+    if !timeout.is_zero() {
+        let mut polled = false;
+        if let Some(output) = std::future::poll_fn(|cx| {
+            if !polled {
+                polled = true;
+                match future.as_mut().poll(cx) {
+                    std::task::Poll::Ready(out) => std::task::Poll::Ready(Some(out)),
+                    std::task::Poll::Pending => std::task::Poll::Ready(None),
+                }
+            } else {
+                std::task::Poll::Ready(None)
+            }
+        })
+        .await
+        {
+            return Ok(output);
+        }
+    }
     tokio::select! {
         biased;
         _ = cancel.cancelled() => Err(std::io::ErrorKind::Interrupted.into()),
@@ -279,6 +301,32 @@ impl<'a> BridgeWaiter<'a> {
             return self.activity.wait(future, cancel).await;
         }
         tokio::pin!(future);
+        if cancel.is_cancelled() {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        if let Some(ref closed_tok) = self.activity.inner.closed_token {
+            if closed_tok.is_cancelled() {
+                return Err(std::io::ErrorKind::ConnectionReset.into());
+            }
+        }
+        {
+            let mut polled = false;
+            if let Some(output) = std::future::poll_fn(|cx| {
+                if !polled {
+                    polled = true;
+                    match future.as_mut().poll(cx) {
+                        std::task::Poll::Ready(out) => std::task::Poll::Ready(Some(out)),
+                        std::task::Poll::Pending => std::task::Poll::Ready(None),
+                    }
+                } else {
+                    std::task::Poll::Ready(None)
+                }
+            })
+            .await
+            {
+                return Ok(output);
+            }
+        }
         loop {
             if cancel.is_cancelled() {
                 return Err(std::io::ErrorKind::Interrupted.into());

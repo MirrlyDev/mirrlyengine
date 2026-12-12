@@ -1,9 +1,15 @@
+#[cfg(feature = "bench-cli")]
+pub mod bin_harness;
+#[cfg(feature = "bench-cli")]
+pub mod external_engine;
+pub mod energy_survival;
 pub mod metrics;
 pub mod mock_upstream;
 pub mod scenarios;
 pub mod tls_cert;
 
-use crate::bench::metrics::{process_rss_bytes, EngineCpuTracker};
+use crate::bench::energy_survival::run_energy_survival_suite;
+use crate::bench::metrics::{capture_process_resources, process_rss_bytes, EngineCpuTracker};
 use crate::bench::mock_upstream::build_io_runtime;
 use crate::bench::scenarios::{
     build_ab_comparison, compute_dial_budget_concurrency, run_chaos_recovery_scenario,
@@ -24,7 +30,7 @@ use tokio_util::sync::CancellationToken;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BenchConfig {
-    /// "quick" | "ab_compare" | "energy_soak" | "gauntlet" | "offline_battery" | "full"
+    /// "quick" | "ab_compare" | "energy_soak" | "gauntlet" | "offline_battery" | "energy_survival" | "full"
     pub mode: String,
     pub duration_secs: Option<u64>,
     pub concurrency: Option<usize>,
@@ -196,6 +202,122 @@ pub struct BenchSummary {
     pub zombie_sockets_total: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct BinaryArtifactMeta {
+    pub path: String,
+    pub sha256: String,
+    pub harness_mode: String,
+    pub exported_cffi_count: usize,
+    pub supports_internal_bench: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ProcessResourceMetrics {
+    pub os_cpu_user_ms: f64,
+    pub os_cpu_kernel_ms: f64,
+    pub os_cpu_total_ms: f64,
+    pub peak_rss_mb: f64,
+    pub voluntary_ctxt_switches: u64,
+    pub nonvoluntary_ctxt_switches: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DeviceHardwareMetrics {
+    pub soc_temp_start_c: f64,
+    pub soc_temp_end_c: f64,
+    pub soc_temp_delta_c: f64,
+    pub modem_temp_start_c: f64,
+    pub modem_temp_end_c: f64,
+    pub modem_temp_delta_c: f64,
+    pub pmic_temp_start_c: f64,
+    pub pmic_temp_end_c: f64,
+    pub pmic_temp_delta_c: f64,
+    pub battery_temp_start_c: f64,
+    pub battery_temp_end_c: f64,
+    pub battery_temp_delta_c: f64,
+    pub avg_cpu_freq_start_mhz: f64,
+    pub avg_cpu_freq_end_mhz: f64,
+    pub charge_counter_start_uah: i64,
+    pub charge_counter_end_uah: i64,
+    pub charge_delta_uah: i64,
+    pub battery_voltage_mv: i32,
+    pub battery_level_pct: i32,
+    pub is_charging: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct QosTierSnapshot {
+    pub qos_level: i32,
+    pub label: String,
+    pub throughput_mbps: f64,
+    pub rps: f64,
+    pub p99_ms: f64,
+    pub cpu_pct: f64,
+    pub cpu_ms_per_mb: f64,
+    pub wakeups_per_sec: f64,
+    pub est_power_mw: f64,
+    pub delivery_pct: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DomainFlowMetrics {
+    pub domain: String,
+    pub role: String,
+    pub packets_ok: u64,
+    pub faults_injected: u64,
+    pub failovers: u64,
+    pub avg_rtt_ms: f64,
+    pub share_pct: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct EnergyBreakdown {
+    pub active_crypto_io_mj: f64,
+    pub wakeup_overhead_mj: f64,
+    pub handshake_churn_mj: f64,
+    pub idle_sleep_mj: f64,
+    pub total_mj: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct EnergySurvivalReport {
+    pub energy_score: u32,
+    pub survival_score: u32,
+    pub energy_mj_per_mb: f64,
+    pub energy_mj_per_1k_rpc: f64,
+    pub est_mah_per_100mb: f64,
+    pub idle_sleep_power_mw: f64,
+    pub active_power_mw: f64,
+    pub sleep_wakeups_per_sec: f64,
+    pub sleep_cpu_pct: f64,
+    pub packet_delivery_pct: f64,
+    pub packets_sent: u64,
+    pub packets_verified: u64,
+    pub packets_dropped: u64,
+    pub screen_wake_survival_pct: f64,
+    pub wake_first_byte_p50_ms: f64,
+    pub wake_first_byte_p99_ms: f64,
+    pub zombie_sockets_caught: u64,
+    pub zombie_stalls_hit: u64,
+    pub flowseal_4domain_balance_pct: f64,
+    pub qos_cpu_reduction_pct: f64,
+    pub qos_power_reduction_pct: f64,
+    pub thermal_headroom_score: u32,
+    #[serde(default)]
+    pub thermal_heat_index: f64,
+    #[serde(default)]
+    pub modem_radio_tail_mw: f64,
+    #[serde(default)]
+    pub autonomous_qos_level_at_42c: i32,
+    #[serde(default)]
+    pub crypto_cpu_ns_per_kb: f64,
+    #[serde(default)]
+    pub ctx_switches_per_sec: f64,
+    pub energy_breakdown: EnergyBreakdown,
+    pub domain_flows: Vec<DomainFlowMetrics>,
+    pub qos_tiers: Vec<QosTierSnapshot>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BenchReport {
     pub schema_version: u32,
@@ -213,6 +335,14 @@ pub struct BenchReport {
     pub diagnostics: Vec<WeakSpotDiagnostic>,
     #[serde(default)]
     pub hardware_offline_verified: bool,
+    #[serde(default)]
+    pub binary_meta: Option<BinaryArtifactMeta>,
+    #[serde(default)]
+    pub process_metrics: Option<ProcessResourceMetrics>,
+    #[serde(default)]
+    pub energy_survival: Option<EnergySurvivalReport>,
+    #[serde(default)]
+    pub device_hardware: Option<DeviceHardwareMetrics>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -450,6 +580,7 @@ fn evaluate_weak_spots(
     cfg: &BenchConfig,
     summary: &BenchSummary,
     scenarios: &[ScenarioResult],
+    energy: Option<&EnergySurvivalReport>,
 ) -> Vec<WeakSpotDiagnostic> {
     let mut diags = Vec::new();
 
@@ -633,6 +764,86 @@ fn evaluate_weak_spots(
         });
     }
 
+    if let Some(es) = energy {
+        let del_sev = if es.packet_delivery_pct < 95.0 {
+            "fail"
+        } else if es.packet_delivery_pct < 99.5 {
+            "warn"
+        } else {
+            "pass"
+        };
+        diags.push(WeakSpotDiagnostic {
+            id: "es_packet_delivery".to_string(),
+            severity: del_sev.to_string(),
+            title: "4-Domain Packet Delivery".to_string(),
+            detail: format!(
+                "{:.2}% verified ({}/{} ok, {} dropped), 4-domain balance {:.0}%",
+                es.packet_delivery_pct,
+                es.packets_verified,
+                es.packets_sent,
+                es.packets_dropped,
+                es.flowseal_4domain_balance_pct
+            ),
+            metric_value: es.packet_delivery_pct,
+            threshold: 99.5,
+        });
+
+        let wake_sev = if es.screen_wake_survival_pct < 85.0 {
+            "fail"
+        } else if es.screen_wake_survival_pct < 95.0 {
+            "warn"
+        } else {
+            "pass"
+        };
+        diags.push(WeakSpotDiagnostic {
+            id: "es_screen_wake_survival".to_string(),
+            severity: wake_sev.to_string(),
+            title: "Screen OFF/ON Wake Survival".to_string(),
+            detail: format!(
+                "{:.1}% 1st-try survival, p99 {:.1} ms, evicted {} zombie sockets",
+                es.screen_wake_survival_pct, es.wake_first_byte_p99_ms, es.zombie_sockets_caught
+            ),
+            metric_value: es.screen_wake_survival_pct,
+            threshold: 95.0,
+        });
+
+        let sleep_sev = if es.sleep_wakeups_per_sec > 20.0 || es.sleep_cpu_pct > 1.5 {
+            "fail"
+        } else if es.sleep_wakeups_per_sec > 6.0 || es.sleep_cpu_pct > 0.5 {
+            "warn"
+        } else {
+            "pass"
+        };
+        diags.push(WeakSpotDiagnostic {
+            id: "es_sleep_quiescence".to_string(),
+            severity: sleep_sev.to_string(),
+            title: "Screen-OFF Standby Drain".to_string(),
+            detail: format!(
+                "{:.2} mW est, {:.1}/s wakeups, {:.2}% CPU during dormancy",
+                es.idle_sleep_power_mw, es.sleep_wakeups_per_sec, es.sleep_cpu_pct
+            ),
+            metric_value: es.sleep_wakeups_per_sec,
+            threshold: 6.0,
+        });
+
+        let qos_sev = if es.qos_tiers.len() >= 3 && es.qos_power_reduction_pct < 0.0 {
+            "warn"
+        } else {
+            "pass"
+        };
+        diags.push(WeakSpotDiagnostic {
+            id: "es_thermal_qos_scaling".to_string(),
+            severity: qos_sev.to_string(),
+            title: "Adaptive Thermal QoS".to_string(),
+            detail: format!(
+                "Power delta {:+.1}%, CPU delta {:+.1}%, thermal score {}/100",
+                -es.qos_power_reduction_pct, -es.qos_cpu_reduction_pct, es.thermal_headroom_score
+            ),
+            metric_value: es.thermal_headroom_score as f64,
+            threshold: 60.0,
+        });
+    }
+
     diags
 }
 
@@ -691,7 +902,12 @@ fn compute_summary(
         }
         zombie_sockets_total = zombie_sockets_total.saturating_add(s.active_tasks_leaked);
         let s_mb = (s.bytes_rx + s.bytes_tx) as f64 / (1024.0 * 1024.0);
-        if s.id.contains("media") || s.id.contains("soak") || s.id == "mixed_stampede" {
+        if s.id.contains("media")
+            || s.id.contains("soak")
+            || s.id == "mixed_stampede"
+            || s.id == "es_4domain_delivery"
+            || s.id == "es_qos_thermal"
+        {
             media_mbps_sum += s.throughput_mbps;
             media_cnt += 1;
             media_cpu_ms += s.engine_cpu_ms;
@@ -709,7 +925,12 @@ fn compute_summary(
                 }
             }
         }
-        if s.id.contains("chat") || s.id == "cold_start_stampede" || s.id == "mixed_stampede" {
+        if s.id.contains("chat")
+            || s.id == "cold_start_stampede"
+            || s.id == "mixed_stampede"
+            || s.id == "es_4domain_delivery"
+            || s.id == "es_screen_lifecycle"
+        {
             chat_rps_sum += s.rps;
             chat_cnt += 1;
             rpc_total += (s.rps * (s.duration_ms as f64 / 1000.0)).round() as u64;
@@ -845,6 +1066,8 @@ pub fn run_blocking(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
+    let proc_start = capture_process_resources();
+    let hw_start = metrics::capture_device_hardware_snapshot();
     let t_start = Instant::now();
 
     let cpu_cores = std::thread::available_parallelism()
@@ -870,10 +1093,13 @@ pub fn run_blocking(
     let is_soak = mode == "energy_soak";
     let is_gauntlet = mode == "gauntlet";
     let is_offline_battery = mode == "offline_battery";
+    let is_energy_survival =
+        mode == "energy_survival" || mode == "proxy_thermal_audit" || mode == "blackbox_thermal";
 
     let total_phases = match mode.as_str() {
         "ab_compare" | "full" => 8,
         "energy_soak" => 3,
+        "energy_survival" | "proxy_thermal_audit" | "blackbox_thermal" => 5,
         "gauntlet" => {
             if cfg.include_live_probe {
                 8
@@ -917,9 +1143,26 @@ pub fn run_blocking(
     let mut scenarios = Vec::new();
     let mut ab_comparisons = Vec::new();
     let mut chat_starvation_ratio = 1.0_f64;
+    let mut energy_survival: Option<EnergySurvivalReport> = None;
 
-    if is_offline_battery {
-        let offline_secs = cfg.duration_secs.unwrap_or(90).clamp(2, 300);
+    if is_energy_survival {
+        if !cancel.is_cancelled() {
+            let (es_scenarios, es_report) = run_energy_survival_suite(
+                &cfg,
+                &eng_rt,
+                &io_rt,
+                &tls_mat,
+                &cpu_tracker,
+                &cancel,
+                1,
+                total_phases,
+                progress.as_ref(),
+            );
+            scenarios.extend(es_scenarios);
+            energy_survival = Some(es_report);
+        }
+    } else if is_offline_battery {
+        let offline_secs = cfg.duration_secs.unwrap_or(90).clamp(2, 7200);
         if !cancel.is_cancelled() {
             scenarios.push(run_offline_battery_scenario(
                 &eng_rt,
@@ -935,22 +1178,23 @@ pub fn run_blocking(
             ));
         }
     } else if is_gauntlet {
-        let dirty_secs = cfg
-            .duration_secs
-            .map(|d| if d <= 3 { d } else { d.clamp(4, 45) })
-            .unwrap_or(14);
-        let mixed_secs = cfg
-            .duration_secs
-            .map(|d| if d <= 3 { d } else { ((d * 5) / 4).clamp(4, 60) })
-            .unwrap_or(18);
-        let churn_rounds = cfg
-            .duration_secs
-            .map(|d| if d <= 3 { 2 } else { (d / 3).clamp(3, 12) as usize })
-            .unwrap_or(6);
-        let offline_secs = cfg
-            .duration_secs
-            .map(|d| if d <= 3 { d } else { d.clamp(4, 60) })
-            .unwrap_or(16);
+        let raw_dur = cfg.duration_secs;
+        let long_budget = raw_dur.filter(|&d| d > 30).map(|d| d.min(7200));
+        let (dirty_secs, mixed_secs, churn_rounds, offline_secs) = if let Some(b) = long_budget {
+            (
+                ((b * 25) / 100).max(15),
+                ((b * 35) / 100).max(20),
+                (b / 45).clamp(6, 40) as usize,
+                ((b * 30) / 100).max(15),
+            )
+        } else {
+            (
+                raw_dur.map(|d| if d <= 3 { d } else { d.clamp(4, 45) }).unwrap_or(14),
+                raw_dur.map(|d| if d <= 3 { d } else { ((d * 5) / 4).clamp(4, 60) }).unwrap_or(18),
+                raw_dur.map(|d| if d <= 3 { 2 } else { (d / 3).clamp(3, 12) as usize }).unwrap_or(6),
+                raw_dur.map(|d| if d <= 3 { d } else { d.clamp(4, 60) }).unwrap_or(16),
+            )
+        };
 
         if !cancel.is_cancelled() {
             scenarios.push(run_cold_start_stampede(
@@ -1032,9 +1276,14 @@ pub fn run_blocking(
             ));
         }
     } else if is_soak {
-        let soak_secs = cfg.duration_secs.unwrap_or(45).clamp(10, 300);
-        let chat_soak_secs = ((soak_secs * 2) / 5).clamp(4, 15);
-        let media_soak_secs = ((soak_secs * 3) / 5).clamp(5, 22);
+        let raw_soak = cfg.duration_secs.unwrap_or(45);
+        let (chat_soak_secs, media_soak_secs) = if raw_soak > 30 {
+            let b = raw_soak.min(7200);
+            (((b * 40) / 100).clamp(10, 2880), ((b * 60) / 100).clamp(15, 4320))
+        } else {
+            let soak_secs = raw_soak.clamp(10, 30);
+            (((soak_secs * 2) / 5).clamp(4, 15), ((soak_secs * 3) / 5).clamp(5, 22))
+        };
         if !cancel.is_cancelled() {
             scenarios.push(run_chat_burst_scenario(
                 &eng_rt,
@@ -1081,12 +1330,22 @@ pub fn run_blocking(
             ));
         }
     } else {
-        let step_secs = cfg
-            .duration_secs
-            .unwrap_or(if quick { 2 } else { 4 })
-            .clamp(1, 30);
+        let long_budget = cfg.duration_secs.filter(|&d| d > 30).map(|d| d.min(7200));
+        let step_secs = if let Some(b) = long_budget {
+            (b / total_phases.max(1) as u64).clamp(15, 900)
+        } else {
+            cfg.duration_secs
+                .unwrap_or(if quick { 2 } else { 4 })
+                .clamp(1, 30)
+        };
+        let media_min_dur = long_budget.map(|_| Duration::from_secs(step_secs));
+        let idle_dur = long_budget
+            .map(|b| Duration::from_secs(((b * 10) / 100).clamp(2, 300)))
+            .unwrap_or_else(|| Duration::from_millis(800));
         let media_mb = if cfg!(debug_assertions) {
             (step_secs as usize * 2).clamp(2, 4)
+        } else if long_budget.is_some() {
+            (step_secs as usize * 2).clamp(4, 16)
         } else {
             (step_secs as usize * 2).clamp(4, 10)
         };
@@ -1157,7 +1416,7 @@ pub fn run_blocking(
                 },
                 media_streams,
                 media_mb * 1024 * 1024,
-                None,
+                media_min_dur,
                 &cancel,
                 3,
                 total_phases,
@@ -1187,7 +1446,7 @@ pub fn run_blocking(
                 },
                 media_streams,
                 media_mb * 1024 * 1024,
-                None,
+                media_min_dur,
                 &cancel,
                 4,
                 total_phases,
@@ -1213,7 +1472,7 @@ pub fn run_blocking(
                 &io_rt,
                 &tls_mat,
                 &cpu_tracker,
-                Duration::from_millis(800),
+                idle_dur,
                 &cancel,
             ));
         }
@@ -1298,9 +1557,26 @@ pub fn run_blocking(
     };
 
     let summary = compute_summary(&micro_results, &scenarios, chat_starvation_ratio);
-    let diagnostics = evaluate_weak_spots(&cfg, &summary, &scenarios);
+    let diagnostics = evaluate_weak_spots(&cfg, &summary, &scenarios, energy_survival.as_ref());
     let total_duration_ms = t_start.elapsed().as_millis() as u64;
     let hardware_offline_verified = cfg.device_offline_confirmed;
+    let proc_end = capture_process_resources();
+    let hw_end = metrics::capture_device_hardware_snapshot();
+    let device_hardware = metrics::diff_device_hardware(&hw_start, &hw_end);
+    let os_cpu_user_ms = (proc_end.user_cpu_ms - proc_start.user_cpu_ms).max(0.0);
+    let os_cpu_kernel_ms = (proc_end.kernel_cpu_ms - proc_start.kernel_cpu_ms).max(0.0);
+    let process_metrics = Some(ProcessResourceMetrics {
+        os_cpu_user_ms,
+        os_cpu_kernel_ms,
+        os_cpu_total_ms: os_cpu_user_ms + os_cpu_kernel_ms,
+        peak_rss_mb: proc_end.peak_rss_mb.max(summary.peak_rss_mb),
+        voluntary_ctxt_switches: proc_end
+            .voluntary_ctxt_switches
+            .saturating_sub(proc_start.voluntary_ctxt_switches),
+        nonvoluntary_ctxt_switches: proc_end
+            .nonvoluntary_ctxt_switches
+            .saturating_sub(proc_start.nonvoluntary_ctxt_switches),
+    });
 
     let device_label = cfg
         .device_label
@@ -1329,6 +1605,10 @@ pub fn run_blocking(
         live_probes,
         diagnostics,
         hardware_offline_verified,
+        binary_meta: None,
+        process_metrics,
+        energy_survival,
+        device_hardware,
     })
 }
 
@@ -1405,5 +1685,59 @@ mod tests {
         assert_eq!(o_report.scenarios[0].id, "offline_battery");
         assert!(o_report.diagnostics.iter().any(|d| d.id == "offline_spin_loop"));
         assert!(o_report.diagnostics.iter().any(|d| d.id == "tunnel_recovery"));
+    }
+
+    #[test]
+    fn energy_survival_mode_tracks_4domains_screen_lifecycle_and_qos() {
+        let cfg = BenchConfig {
+            mode: "energy_survival".to_string(),
+            duration_secs: Some(2),
+            concurrency: Some(2),
+            worker_threads: Some(2),
+            inject_rtt_ms: 2,
+            include_micro: true,
+            include_live_probe: false,
+            live_probe_domain: None,
+            device_label: Some("unit-test-energy".to_string()),
+            device_offline_confirmed: false,
+        };
+
+        let report = run_blocking(cfg, CancellationToken::new(), None).expect("energy_survival succeeds");
+        assert_eq!(report.scenarios.len(), 4);
+        let es = report.energy_survival.expect("energy_survival summary populated");
+        assert!(es.energy_score > 0);
+        assert!(es.survival_score > 0);
+        assert_eq!(es.domain_flows.len(), 4);
+        assert_eq!(es.qos_tiers.len(), 3);
+        assert!(es.packets_verified > 0);
+        assert!(es.packet_delivery_pct >= 90.0);
+        assert!(es.zombie_sockets_caught > 0);
+        assert!(report.diagnostics.iter().any(|d| d.id == "es_packet_delivery"));
+        assert!(report.diagnostics.iter().any(|d| d.id == "es_screen_wake_survival"));
+        assert!(report.diagnostics.iter().any(|d| d.id == "es_sleep_quiescence"));
+    }
+
+    #[test]
+    fn adaptive_sample_interval_bounds_long_soak_timeseries() {
+        use crate::bench::metrics::adaptive_sample_interval;
+        assert_eq!(adaptive_sample_interval(std::time::Duration::from_secs(4)), std::time::Duration::from_millis(200));
+        assert_eq!(adaptive_sample_interval(std::time::Duration::from_secs(1800)), std::time::Duration::from_millis(10_000));
+        assert_eq!(adaptive_sample_interval(std::time::Duration::from_secs(3600)), std::time::Duration::from_millis(10_000));
+    }
+
+    #[test]
+    fn long_run_budgets_scale_proportional_for_5_to_60_minutes() {
+        for &mins_sec in &[300u64, 900, 1800, 3600] {
+            let (flow, cycles, sleep_ms, tier, deep) =
+                energy_survival::compute_energy_survival_budgets(Some(mins_sec));
+            let total_secs = flow.as_secs()
+                + (cycles as u64 * sleep_ms) / 1000
+                + (tier.as_secs() * 3)
+                + deep.as_secs();
+            assert!(
+                total_secs >= (mins_sec * 85) / 100 && total_secs <= (mins_sec * 110) / 100,
+                "budget {mins_sec}s produced out-of-range total {total_secs}s"
+            );
+        }
     }
 }

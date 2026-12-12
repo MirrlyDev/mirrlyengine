@@ -807,8 +807,11 @@ fn autopilot_ffi_toggle_status_and_reset_roundtrip() {
     SetZombiePoolMaxAgeSecs(0);
 
     let prev_qos = GetBatteryQoSLevel();
+    mirrlyengine::config::reset_runtime_thermal_state();
     SetBatteryQoSLevel(2);
     assert_eq!(GetBatteryQoSLevel(), 2);
+    SetBatteryQoSLevel(0);
+    assert_eq!(GetBatteryQoSLevel(), 0);
     SetDevicePowerTelemetry(3, 425, 1550, 28, 0);
     let telem = mirrlyengine::config::get_device_power_telemetry();
     assert_eq!(telem.thermal_status, 3);
@@ -816,7 +819,10 @@ fn autopilot_ffi_toggle_status_and_reset_roundtrip() {
     assert_eq!(telem.current_now_ma, 1550);
     assert_eq!(telem.heat_rate_tenths_per_min, 28);
     assert!(!telem.is_charging);
+    assert_eq!(GetBatteryQoSLevel(), 2);
+    assert_eq!(mirrlyengine::config::get_effective_qos_reason(), "thermal_severe");
     assert!(mirrlyengine::config::max_socket_buffer() <= 128 * 1024);
     assert_eq!(mirrlyengine::config::adaptive_parallel_socket_limit(), 1);
+    mirrlyengine::config::reset_runtime_thermal_state();
     SetBatteryQoSLevel(prev_qos);
 }
