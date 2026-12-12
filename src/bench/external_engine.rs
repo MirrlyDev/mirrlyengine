@@ -1892,17 +1892,19 @@ pub fn run_external_engine_benchmark(
         .round()
         .clamp(0.0, 1000.0) as u32;
 
-    let label = opts
-        .label
-        .clone()
-        .or_else(|| cfg.device_label.clone())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| {
-            Path::new(&running.artifact_path)
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| running.artifact_path.clone())
-        });
+    let label = crate::bench::sanitize_benchmark_label(
+        &opts
+            .label
+            .clone()
+            .or_else(|| cfg.device_label.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                Path::new(&running.artifact_path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| running.artifact_path.clone())
+            }),
+    );
 
     let pid_tag = running
         .pid
@@ -2131,7 +2133,7 @@ pub fn run_external_engine_benchmark(
         }],
         hardware_offline_verified: !matches!(opts.proto, ExternalProto::MtprotoLive),
         binary_meta: Some(BinaryArtifactMeta {
-            path: running.artifact_path,
+            path: crate::bench::sanitize_artifact_display_path(&running.artifact_path),
             sha256: running.sha256,
             harness_mode: format!("external_pid_{}", opts.proto.as_str()),
             exported_cffi_count: 0,

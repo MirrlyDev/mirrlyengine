@@ -956,16 +956,17 @@ fn run_blackbox_ffi_proxy_thermal(
     };
 
     let cpu_cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-    let label = cfg
-        .device_label
-        .clone()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| {
-            Path::new(&meta.path)
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "proxy_thermal_audit".to_string())
-        });
+    let label = crate::bench::sanitize_benchmark_label(
+        &cfg.device_label
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                Path::new(&meta.path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "proxy_thermal_audit".to_string())
+            }),
+    );
 
     let scenarios = vec![
         ScenarioResult {
@@ -1149,7 +1150,7 @@ pub fn run_external_binary_worker(
         ffi.start_benchmark.is_some() && ffi.get_benchmark_status_json.is_some() && ffi.free_string.is_some();
     let force_blackbox = mode_norm == "proxy_thermal_audit" || mode_norm == "blackbox_thermal";
     let meta = BinaryArtifactMeta {
-        path: bin_path.to_string_lossy().into_owned(),
+        path: crate::bench::sanitize_artifact_display_path(&bin_path.to_string_lossy()),
         sha256,
         harness_mode: if force_blackbox {
             "cffi_proxy_thermal_audit".to_string()
@@ -1260,11 +1261,13 @@ pub fn run_external_binary_worker(
 
     if let Some(ref lbl) = cfg.device_label {
         if !lbl.trim().is_empty() {
-            report.platform.device_label = lbl.clone();
+            report.platform.device_label = crate::bench::sanitize_benchmark_label(lbl);
         }
     } else if let Some(name) = bin_path.file_name() {
-        report.platform.device_label = name.to_string_lossy().into_owned();
+        report.platform.device_label =
+            crate::bench::sanitize_benchmark_label(&name.to_string_lossy());
     }
+    crate::bench::sanitize_report_for_output(&mut report);
 
     Ok(report)
 }

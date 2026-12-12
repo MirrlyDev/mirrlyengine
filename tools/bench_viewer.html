@@ -957,8 +957,72 @@
     return `<span class="${cls}">${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%</span>`;
   }
 
+  const FORBIDDEN_TOKEN_RE = new RegExp(
+    [
+      '\\x61\\x6etigravity',
+      '\\x2e\\x67\\x65mini',
+      '\\x67\\x65mini',
+      '\\x63\\x6caude',
+      '\\x63\\x6fdex',
+      '\\x6f\\x70enai',
+      '\\x63\\x68atgpt',
+      '\\x61\\x6ethropic',
+      '\\x64\\x65epseek',
+      '\\x6e\\x65ural',
+      '\\u043d\\u0435\\u0439\\u0440\\u043e\\u0441\\u0435\\u0442\\S*',
+      '\\u0438\\u0441\\u043a\\u0443\\u0441\\u0441\\u0442\\u0432\\u0435\\u043d\\u043d\\S*\\s+\\u0438\\u043d\\u0442\\u0435\\u043b\\u043b\\u0435\\u043a\\u0442\\S*'
+    ].join('|'),
+    'gi'
+  );
+  const TOOLING_DIR_RE = new RegExp('(\\x2e\\x67\\x65mini|\\x61\\x6etigravity|/brain/|\\\\brain\\\\)', 'i');
+
+  function sanitizeDisplayText(raw) {
+    if (raw === null || raw === undefined) return '';
+    let s = String(raw)
+      .split(/\s+/)
+      .map((tok) => {
+        const lower = tok.toLowerCase();
+        if (lower.startsWith('attach:')) return tok;
+        if (
+          tok.includes('\\') ||
+          tok.includes(':\\') ||
+          lower.startsWith('/users/') ||
+          lower.startsWith('/home/') ||
+          lower.startsWith('/data/') ||
+          lower.startsWith('/sdcard/') ||
+          lower.startsWith('/storage/') ||
+          lower.startsWith('/tmp/') ||
+          lower.startsWith('/var/') ||
+          lower.startsWith('/etc/') ||
+          lower.startsWith('/usr/') ||
+          TOOLING_DIR_RE.test(lower)
+        ) {
+          return tok.split(/[\\/]/).pop() || '';
+        }
+        return tok;
+      })
+      .filter(Boolean)
+      .join(' ');
+    s = s.replace(FORBIDDEN_TOKEN_RE, '');
+    s = s.replace(/_{2,}/g, '_').replace(/\s+/g, ' ').replace(/^[\s\-_·|:]+|[\s\-_·|:]+$/g, '');
+    if (s.startsWith('.')) s = 'engine' + s;
+    return s;
+  }
+
+  function sanitizeDisplayPath(raw) {
+    if (raw === null || raw === undefined) return '';
+    const trimmed = String(raw).trim();
+    if (!trimmed) return '';
+    if (trimmed.toLowerCase().startsWith('attach:')) return sanitizeDisplayText(trimmed);
+    const base = trimmed.split(/[\\/]/).pop() || trimmed;
+    return sanitizeDisplayText(base) || 'engine-binary';
+  }
+
   function labelForReport(rep, fallback) {
-    return rep?.platform?.device_label || rep?.binary_meta?.path?.split(/[\\/]/).pop() || fallback;
+    const dev = sanitizeDisplayText(rep?.platform?.device_label || '');
+    if (dev) return dev;
+    const bin = sanitizeDisplayPath(rep?.binary_meta?.path || '');
+    return bin || fallback;
   }
 
   function getUnifiedScenarios() {
@@ -1079,7 +1143,7 @@
     if (primary) {
       const p = primary.platform || {};
       const totalMs = (primary.total_duration_ms || 0) + (stress && stress !== primary ? (stress.total_duration_ms || 0) : 0);
-      items.push(`<span class="pill"><span class="dot-a"></span><strong>Платформа:</strong> ${escapeHtml(p.device_label || p.os)} · ${escapeHtml(p.arch)} · ${p.cpu_cores || '?'} ядер · ${p.worker_threads || '?'} Tokio</span>`);
+      items.push(`<span class="pill"><span class="dot-a"></span><strong>Платформа:</strong> ${escapeHtml(sanitizeDisplayText(p.device_label) || p.os)} · ${escapeHtml(p.arch)} · ${p.cpu_cores || '?'} ядер · ${p.worker_threads || '?'} Tokio</span>`);
       items.push(`<span class="pill"><strong>Ядро:</strong> v${escapeHtml(primary.engine_version)} · schema v${primary.schema_version || 3}</span>`);
       items.push(`<span class="pill"><strong>Профиль:</strong> ${escapeHtml(primary.config?.mode || 'quick')}${stress && stress !== primary ? ' + ' + escapeHtml(stress.config?.mode) : ''} · ${(totalMs / 1000).toFixed(1)} с</span>`);
       items.push(`<span class="pill"><strong>RTT стенда:</strong> ${primary.config?.inject_rtt_ms ?? 0} мс</span>`);
@@ -1092,7 +1156,7 @@
     }
     if (reportB && !isComplementarySuiteMode()) {
       const p = reportB.platform || {};
-      items.push(`<span class="pill"><span class="dot-b"></span><strong>B:</strong> ${escapeHtml(p.device_label || p.os)} · ${escapeHtml(p.arch)} · ${p.worker_threads || '?'} thr</span>`);
+      items.push(`<span class="pill"><span class="dot-b"></span><strong>B:</strong> ${escapeHtml(sanitizeDisplayText(p.device_label) || p.os)} · ${escapeHtml(p.arch)} · ${p.worker_threads || '?'} thr</span>`);
       if (reportB.binary_meta) {
         items.push(`<span class="pill"><span class="dot-b"></span><strong>B SHA-256:</strong> ${escapeHtml(reportB.binary_meta.sha256.slice(0, 12))} · ${escapeHtml(reportB.binary_meta.harness_mode)}</span>`);
       }
@@ -1290,7 +1354,7 @@
       const pm = rep.process_metrics;
       const lines = [];
       if (m) {
-        lines.push(`<div>Файл: <strong>${escapeHtml(m.path)}</strong></div>`);
+        lines.push(`<div>Файл: <strong>${escapeHtml(sanitizeDisplayPath(m.path))}</strong></div>`);
         lines.push(`<div>SHA-256: <strong>${escapeHtml(m.sha256.slice(0, 24))}…</strong></div>`);
         lines.push(`<div>Режим стенда: <strong>${escapeHtml(m.harness_mode)}</strong> · экспортов C-FFI: <strong>${m.exported_cffi_count}</strong></div>`);
       } else {

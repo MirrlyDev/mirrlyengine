@@ -1578,11 +1578,12 @@ pub fn run_blocking(
             .saturating_sub(proc_start.nonvoluntary_ctxt_switches),
     });
 
-    let device_label = cfg
-        .device_label
-        .clone()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| format!("{} {}", std::env::consts::OS, std::env::consts::ARCH));
+    let device_label = sanitize_benchmark_label(
+        &cfg.device_label
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("{} {}", std::env::consts::OS, std::env::consts::ARCH)),
+    );
 
     Ok(BenchReport {
         schema_version: 3,
@@ -1739,5 +1740,188 @@ mod tests {
                 "budget {mins_sec}s produced out-of-range total {total_secs}s"
             );
         }
+    }
+
+    #[test]
+    fn sanitize_artifact_display_path_strips_antigravity_and_host_dirs() {
+        assert_eq!(
+            sanitize_artifact_display_path(
+                r"C:\Users\iplii\.gemini\antigravity\brain\abc-123\scratch\mirrlyengine.dll"
+            ),
+            "mirrlyengine.dll"
+        );
+        assert_eq!(
+            sanitize_artifact_display_path(
+                "/data/user/0/com.mirrly.bench/files/engines/libtgwsproxy.so"
+            ),
+            "libtgwsproxy.so"
+        );
+        assert_eq!(
+            sanitize_artifact_display_path("attach:127.0.0.1:10808@pid=42"),
+            "attach:127.0.0.1:10808@pid=42"
+        );
+        assert_eq!(
+            sanitize_artifact_display_path("/tmp/antigravity_gemini_neural_engine.so"),
+            "engine.so"
+        );
+    }
+
+    #[test]
+    fn sanitize_report_for_output_redacts_paths_and_ai_tokens() {
+        let cfg = BenchConfig {
+            mode: "ab_compare".to_string(),
+            duration_secs: Some(1),
+            concurrency: Some(1),
+            worker_threads: Some(2),
+            inject_rtt_ms: 0,
+            include_micro: false,
+            include_live_probe: false,
+            live_probe_domain: None,
+            device_label: Some("Antigravity Neural Claude Gemini Host".to_string()),
+            device_offline_confirmed: false,
+        };
+        let mut rep = run_blocking(cfg, CancellationToken::new(), None).expect("bench succeeds");
+        rep.binary_meta = Some(BinaryArtifactMeta {
+            path: r"C:\Users\iplii\.gemini\antigravity\brain\x\mirrlyengine.dll".to_string(),
+            sha256: "abc".to_string(),
+            harness_mode: "internal".to_string(),
+            exported_cffi_count: 1,
+            supports_internal_bench: true,
+        });
+        sanitize_report_for_output(&mut rep);
+        assert_eq!(rep.platform.device_label, "Host");
+        assert_eq!(rep.binary_meta.unwrap().path, "mirrlyengine.dll");
+    }
+}
+
+fn strip_case_insensitive(haystack: &str, needle_lower: &str) -> String {
+    let needle_chars: Vec<char> = needle_lower.chars().collect();
+    if needle_chars.is_empty() {
+        return haystack.to_string();
+    }
+    let h_chars: Vec<char> = haystack.chars().collect();
+    let h_lower: Vec<char> = h_chars
+        .iter()
+        .map(|c| c.to_lowercase().next().unwrap_or(*c))
+        .collect();
+    let mut out = String::with_capacity(haystack.len());
+    let mut i = 0;
+    while i < h_chars.len() {
+        if i + needle_chars.len() <= h_lower.len()
+            && h_lower[i..i + needle_chars.len()] == needle_chars[..]
+        {
+            i += needle_chars.len();
+        } else {
+            out.push(h_chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn looks_like_host_or_tooling_path(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    let is_attach = lower.starts_with("attach:");
+    if is_attach {
+        return false;
+    }
+    token.contains('\\')
+        || token.contains(":\\")
+        || lower.starts_with("/users/")
+        || lower.starts_with("/home/")
+        || lower.starts_with("/data/")
+        || lower.starts_with("/sdcard/")
+        || lower.starts_with("/storage/")
+        || lower.starts_with("/tmp/")
+        || lower.starts_with("/var/")
+        || lower.starts_with("/etc/")
+        || lower.starts_with("/usr/")
+        || lower.contains(".gemini")
+        || lower.contains("antigravity")
+        || lower.contains("/brain/")
+}
+
+/// Scrubs host filesystem paths and tooling/AI terms from benchmark labels.
+pub fn sanitize_benchmark_label(raw: &str) -> String {
+    const FORBIDDEN: &[&str] = &[
+        "antigravity",
+        ".gemini",
+        "gemini",
+        "claude",
+        "codex",
+        "openai",
+        "chatgpt",
+        "anthropic",
+        "deepseek",
+        "neural",
+        "нейросети",
+        "нейросеть",
+        "нейросет",
+        "искусственный интеллект",
+    ];
+    let mut cleaned_tokens = Vec::new();
+    for tok in raw.split_whitespace() {
+        let kept = if looks_like_host_or_tooling_path(tok) {
+            tok.rsplit(['/', '\\']).next().unwrap_or("")
+        } else {
+            tok
+        };
+        if !kept.is_empty() {
+            cleaned_tokens.push(kept);
+        }
+    }
+    let mut s = cleaned_tokens.join(" ");
+    for pat in FORBIDDEN {
+        s = strip_case_insensitive(&s, pat);
+    }
+    // Collapse repeated punctuation left around removed substrings (e.g. "__engine" or "Host · ")
+    while s.contains("__") {
+        s = s.replace("__", "_");
+    }
+    s = s
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim_matches(|c: char| matches!(c, ' ' | '-' | '_' | '·' | '|' | ':'))
+        .trim()
+        .to_string();
+    if s.starts_with('.') {
+        s = format!("engine{s}");
+    }
+    s
+}
+
+/// Reduces artifact paths in benchmark reports to safe display basenames (`attach:` specs preserved).
+pub fn sanitize_artifact_display_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("attach:") {
+        return sanitize_benchmark_label(trimmed);
+    }
+    let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    let cleaned = sanitize_benchmark_label(base);
+    if cleaned.is_empty() {
+        "engine-binary".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Ensures emitted benchmark reports contain no host paths, tooling paths, or AI terms.
+pub fn sanitize_report_for_output(report: &mut BenchReport) {
+    let cleaned_lbl = sanitize_benchmark_label(&report.platform.device_label);
+    if !cleaned_lbl.is_empty() {
+        report.platform.device_label = cleaned_lbl;
+    } else if report.platform.device_label.trim().is_empty() {
+        report.platform.device_label =
+            format!("{} {}", report.platform.os, report.platform.arch);
+    }
+    if let Some(ref mut cfg_lbl) = report.config.device_label {
+        *cfg_lbl = sanitize_benchmark_label(cfg_lbl);
+    }
+    if let Some(ref mut meta) = report.binary_meta {
+        meta.path = sanitize_artifact_display_path(&meta.path);
     }
 }

@@ -143,8 +143,9 @@ fn load_report_from_json_file(path: &Path) -> Result<(BenchReport, String), Stri
     } else {
         val
     };
-    let report: BenchReport = serde_json::from_value(report_val)
+    let mut report: BenchReport = serde_json::from_value(report_val)
         .map_err(|e| format!("JSON in {} does not match BenchReport: {e}", path.display()))?;
+    mirrlyengine::bench::sanitize_report_for_output(&mut report);
     let normalized = serde_json::to_string_pretty(&report)
         .map_err(|e| format!("serialize normalized report: {e}"))?;
     Ok((report, normalized))
@@ -253,7 +254,9 @@ fn print_report_summary(report: &BenchReport) {
         );
         println!(
             "Path: {} | C-FFI Exports: {} | Internal Bench: {}",
-            meta.path, meta.exported_cffi_count, meta.supports_internal_bench
+            mirrlyengine::bench::sanitize_artifact_display_path(&meta.path),
+            meta.exported_cffi_count,
+            meta.supports_internal_bench
         );
         println!("SHA-256: {}", meta.sha256);
     }
@@ -492,13 +495,13 @@ fn print_binary_comparison(a: &BenchReport, b: &BenchReport) {
     if let (Some(ma), Some(mb)) = (&a.binary_meta, &b.binary_meta) {
         println!(
             "A: {} (sha256: {}.. | mode={})",
-            ma.path,
+            mirrlyengine::bench::sanitize_artifact_display_path(&ma.path),
             &ma.sha256[..12.min(ma.sha256.len())],
             ma.harness_mode
         );
         println!(
             "B: {} (sha256: {}.. | mode={})",
-            mb.path,
+            mirrlyengine::bench::sanitize_artifact_display_path(&mb.path),
             &mb.sha256[..12.min(mb.sha256.len())],
             mb.harness_mode
         );
@@ -1027,14 +1030,18 @@ fn main() {
             socks_auth: socks_auth.clone(),
             label: label_a.clone().or_else(|| cfg.device_label.clone()),
         };
-        println!("[1/2] Benchmarking Engine A: {spec_a}");
-        let rep_a = match run_external_engine_benchmark(&tgt_a, &cfg, &opts_a) {
+        println!(
+            "[1/2] Benchmarking Engine A: {}",
+            mirrlyengine::bench::sanitize_benchmark_label(spec_a)
+        );
+        let mut rep_a = match run_external_engine_benchmark(&tgt_a, &cfg, &opts_a) {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("Engine A failed: {e}");
                 std::process::exit(1);
             }
         };
+        mirrlyengine::bench::sanitize_report_for_output(&mut rep_a);
         let json_a = serde_json::to_string_pretty(&rep_a).unwrap_or_else(|_| "{}".to_string());
         if let Some(ref p) = out_a_path {
             write_text_file(p, &json_a, "engine A JSON report");
@@ -1046,14 +1053,18 @@ fn main() {
             socks_auth: socks_auth.clone(),
             label: label_b.clone().or_else(|| cfg.device_label.clone()),
         };
-        println!("[2/2] Benchmarking Engine B: {spec_b}");
-        let rep_b = match run_external_engine_benchmark(&tgt_b, &cfg, &opts_b) {
+        println!(
+            "[2/2] Benchmarking Engine B: {}",
+            mirrlyengine::bench::sanitize_benchmark_label(spec_b)
+        );
+        let mut rep_b = match run_external_engine_benchmark(&tgt_b, &cfg, &opts_b) {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("Engine B failed: {e}");
                 std::process::exit(1);
             }
         };
+        mirrlyengine::bench::sanitize_report_for_output(&mut rep_b);
         let json_b = serde_json::to_string_pretty(&rep_b).unwrap_or_else(|_| "{}".to_string());
         if let Some(ref p) = out_b_path {
             write_text_file(p, &json_b, "engine B JSON report");
@@ -1092,7 +1103,7 @@ fn main() {
         println!(
             "mirrlybench: external-engine proto={} target={} os={} arch={}",
             proto.as_str(),
-            spec,
+            mirrlyengine::bench::sanitize_benchmark_label(spec),
             std::env::consts::OS,
             std::env::consts::ARCH
         );
@@ -1102,13 +1113,14 @@ fn main() {
             socks_auth: socks_auth.clone(),
             label: cfg.device_label.clone(),
         };
-        let report = match run_external_engine_benchmark(&tgt, &cfg, &opts) {
+        let mut report = match run_external_engine_benchmark(&tgt, &cfg, &opts) {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("External engine benchmark failed: {e}");
                 std::process::exit(1);
             }
         };
+        mirrlyengine::bench::sanitize_report_for_output(&mut report);
         print_report_summary(&report);
         let json = serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string());
         if let Some(ref p) = out_path {
@@ -1126,13 +1138,14 @@ fn main() {
 
     // Mode 0: Direct isolated worker process (--worker-bin <path>)
     if let Some(ref wbin) = worker_bin {
-        let report = match run_external_binary_worker(wbin, &cfg) {
+        let mut report = match run_external_binary_worker(wbin, &cfg) {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("Binary harness worker failed for {}: {e}", wbin.display());
                 std::process::exit(1);
             }
         };
+        mirrlyengine::bench::sanitize_report_for_output(&mut report);
         let json = serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string());
         if let Some(ref p) = out_path {
             write_text_file(p, &json, "worker JSON report");
@@ -1192,7 +1205,10 @@ fn main() {
             std::env::consts::ARCH,
             cfg.inject_rtt_ms
         );
-        println!("[1/2] Benchmarking Binary A: {}", path_a.display());
+        println!(
+            "[1/2] Benchmarking Binary A: {}",
+            mirrlyengine::bench::sanitize_artifact_display_path(&path_a.to_string_lossy())
+        );
         let (rep_a, json_a) = match spawn_isolated_binary_worker(
             path_a,
             &cfg,
@@ -1206,7 +1222,10 @@ fn main() {
             }
         };
 
-        println!("[2/2] Benchmarking Binary B: {}", path_b.display());
+        println!(
+            "[2/2] Benchmarking Binary B: {}",
+            mirrlyengine::bench::sanitize_artifact_display_path(&path_b.to_string_lossy())
+        );
         let (rep_b, json_b) = match spawn_isolated_binary_worker(
             path_b,
             &cfg,
@@ -1248,7 +1267,7 @@ fn main() {
         println!(
             "mirrlybench: single-binary mode={} bin={} os={} arch={} rtt={}ms",
             cfg.mode,
-            bin_path.display(),
+            mirrlyengine::bench::sanitize_artifact_display_path(&bin_path.to_string_lossy()),
             std::env::consts::OS,
             std::env::consts::ARCH,
             cfg.inject_rtt_ms
@@ -1299,7 +1318,7 @@ fn main() {
         );
     });
 
-    let report = match run_blocking(cfg, CancellationToken::new(), Some(progress)) {
+    let mut report = match run_blocking(cfg, CancellationToken::new(), Some(progress)) {
         Ok(r) => {
             eprintln!();
             r
@@ -1309,6 +1328,7 @@ fn main() {
             std::process::exit(1);
         }
     };
+    mirrlyengine::bench::sanitize_report_for_output(&mut report);
 
     print_report_summary(&report);
 
