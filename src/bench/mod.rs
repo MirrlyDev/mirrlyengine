@@ -847,6 +847,91 @@ fn evaluate_weak_spots(
     diags
 }
 
+pub struct OpenScoreInputs {
+    pub is_micro_traffic: bool,
+    pub unmeasured_attach: bool,
+    pub energy_mj_per_mb: f64,
+    pub energy_mj_per_1k_rpc: f64,
+    pub idle_sleep_power_mw: f64,
+    pub sleep_wakeups_per_sec: f64,
+    pub sleep_cpu_pct: f64,
+    pub thermal_headroom_score: u32,
+    pub wake_pct: f64,
+    pub delivery_pct: f64,
+    pub sustained_mbps: f64,
+    pub rps: f64,
+    pub p50_ms: f64,
+}
+
+/// Open-ended Reference-1000 energy & efficiency score (1000 = Reference Baseline, uncapped
+/// above 1000 with logarithmic overdrive for low mJ/MB, high speed, fast TTFB, and silent sleep).
+pub fn compute_open_energy_score(inp: &OpenScoreInputs) -> u32 {
+    let eff_base = if inp.unmeasured_attach {
+        150.0
+    } else if !inp.is_micro_traffic && inp.energy_mj_per_mb > 0.0 {
+        let base = 300.0 / (1.0 + inp.energy_mj_per_mb / 12.0);
+        let overdrive = if inp.energy_mj_per_mb < 10.0 {
+            120.0 * (10.0 / inp.energy_mj_per_mb.max(0.05)).ln()
+        } else {
+            0.0
+        };
+        base + overdrive
+    } else if inp.energy_mj_per_1k_rpc > 0.0 {
+        let base = 300.0 / (1.0 + inp.energy_mj_per_1k_rpc / 600.0);
+        let overdrive = if inp.energy_mj_per_1k_rpc < 600.0 {
+            90.0 * (600.0 / inp.energy_mj_per_1k_rpc.max(1.0)).ln()
+        } else {
+            0.0
+        };
+        base + overdrive
+    } else {
+        150.0
+    };
+
+    let sleep_base = 250.0 / (1.0 + (inp.idle_sleep_power_mw - 0.45).max(0.0) * 0.12);
+    let silent_bonus = if inp.sleep_wakeups_per_sec <= 0.1 && inp.sleep_cpu_pct <= 0.01 {
+        40.0
+    } else {
+        0.0
+    };
+    let sleep_pts = sleep_base + silent_bonus;
+
+    let thermal_pts = (inp.thermal_headroom_score as f64 / 100.0) * 200.0;
+    let reliability_pts = inp.wake_pct * 1.5 + inp.delivery_pct;
+
+    let speed_overdrive = if inp.delivery_pct >= 95.0 {
+        if !inp.is_micro_traffic && inp.sustained_mbps > 500.0 {
+            85.0 * (inp.sustained_mbps / 500.0).ln()
+        } else if inp.is_micro_traffic {
+            let lat_bonus = if inp.p50_ms > 0.0 && inp.p50_ms < 200.0 {
+                70.0 * (200.0 / inp.p50_ms.max(1.0)).ln()
+            } else {
+                0.0
+            };
+            let rps_bonus = if inp.rps > 8.0 {
+                55.0 * (inp.rps / 8.0).ln()
+            } else {
+                0.0
+            };
+            lat_bonus + rps_bonus
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+
+    let delivery_gate = if inp.delivery_pct < 50.0 {
+        (inp.delivery_pct / 50.0).clamp(0.05, 1.0)
+    } else {
+        1.0
+    };
+
+    ((eff_base + sleep_pts + thermal_pts + reliability_pts + speed_overdrive) * delivery_gate)
+        .round()
+        .max(0.0) as u32
+}
+
 fn compute_summary(
     micro: &[MicroBenchResult],
     scenarios: &[ScenarioResult],
@@ -1010,11 +1095,19 @@ fn compute_summary(
         0.0
     };
 
-    // Composite engineering score (calibrated across ARM64 mobile and desktop):
-    // Throughput (up to 450) + Chat RPS (up to 220) + Chat Latency (up to 160)
-    // + Thermal Stability (up to 110) + Crypto micro-kernel speed (up to 120)
-    let throughput_pts = (sustained_mbps * 0.85).min(450.0);
-    let chat_pts = (chat_rps * 0.15).min(220.0);
+    // Composite engineering score (Reference-1000 scale with open overdrive above reference):
+    // Throughput (450 ref) + Chat RPS (220 ref) + Chat Latency (160) + Thermal Stability (110)
+    // + Crypto micro-kernel speed (120 ref) + smooth log overdrive beyond reference saturation.
+    let throughput_pts = if sustained_mbps > 530.0 {
+        450.0 + 75.0 * (sustained_mbps / 530.0).ln()
+    } else {
+        (sustained_mbps * 0.85).max(0.0)
+    };
+    let chat_pts = if chat_rps > 1467.0 {
+        220.0 + 45.0 * (chat_rps / 1467.0).ln()
+    } else {
+        (chat_rps * 0.15).max(0.0)
+    };
     let latency_pts = if p99_ms > 0.0 {
         160.0 / (1.0 + p99_ms * 0.05)
     } else {
@@ -1023,7 +1116,13 @@ fn compute_summary(
     let stability_pts = (throttling_ratio * 100.0).clamp(0.0, 110.0);
     let micro_bonus = micro
         .first()
-        .map(|m| (m.throughput_mbps / 150.0).min(120.0))
+        .map(|m| {
+            if m.throughput_mbps > 18_000.0 {
+                120.0 + 35.0 * (m.throughput_mbps / 18_000.0).ln()
+            } else {
+                (m.throughput_mbps / 150.0).max(0.0)
+            }
+        })
         .unwrap_or(0.0);
     let score_f = throughput_pts + chat_pts + latency_pts + stability_pts + micro_bonus;
 
@@ -1764,6 +1863,42 @@ mod tests {
             sanitize_artifact_display_path("/tmp/antigravity_gemini_neural_engine.so"),
             "engine.so"
         );
+    }
+
+    #[test]
+    fn test_open_energy_score_exceeds_1000_above_reference() {
+        let baseline = compute_open_energy_score(&OpenScoreInputs {
+            is_micro_traffic: false,
+            unmeasured_attach: false,
+            energy_mj_per_mb: 12.0,
+            energy_mj_per_1k_rpc: 0.0,
+            idle_sleep_power_mw: 0.5,
+            sleep_wakeups_per_sec: 0.0,
+            sleep_cpu_pct: 0.0,
+            thermal_headroom_score: 85,
+            wake_pct: 100.0,
+            delivery_pct: 100.0,
+            sustained_mbps: 450.0,
+            rps: 1000.0,
+            p50_ms: 1.0,
+        });
+        let elite = compute_open_energy_score(&OpenScoreInputs {
+            is_micro_traffic: false,
+            unmeasured_attach: false,
+            energy_mj_per_mb: 3.5,
+            energy_mj_per_1k_rpc: 0.0,
+            idle_sleep_power_mw: 0.45,
+            sleep_wakeups_per_sec: 0.0,
+            sleep_cpu_pct: 0.0,
+            thermal_headroom_score: 90,
+            wake_pct: 100.0,
+            delivery_pct: 100.0,
+            sustained_mbps: 4200.0,
+            rps: 35000.0,
+            p50_ms: 0.1,
+        });
+        assert!(baseline > 750 && baseline < 980, "baseline={baseline}");
+        assert!(elite > 1100, "expected elite uncapped score > 1100, got {elite}");
     }
 
     #[test]

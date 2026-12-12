@@ -35,6 +35,8 @@ type HmacSha256 = Hmac<Sha256>;
 const DEFAULT_PLAIN_SECRET: &str = "dd00112233445566778899aabbccddeeff";
 // "google.com" = 676f6f676c652e636f6d
 const DEFAULT_FAKETLS_SECRET: &str = "ee00112233445566778899aabbccddeeff676f6f676c652e636f6d";
+const DEFAULT_EXT_DC_IPS: &str =
+    "1:149.154.175.50,2:149.154.167.220,3:149.154.175.100,4:149.154.167.220,5:91.108.56.130";
 
 const TL_REQ_PQ_MULTI: u32 = 0xbe7e_8ef1;
 const TL_RES_PQ: u32 = 0x0516_2463;
@@ -55,6 +57,8 @@ pub enum ExternalProto {
     Mtproto,
     MtprotoFakeTls,
     MtprotoLive,
+    LiveSocks5,
+    LiveMtproto,
 }
 
 impl ExternalProto {
@@ -65,8 +69,10 @@ impl ExternalProto {
             "mtproto" | "mtproto-obfs2" | "obfs2" => Ok(Self::Mtproto),
             "mtproto-faketls" | "faketls" | "ee" => Ok(Self::MtprotoFakeTls),
             "mtproto-live" | "live" => Ok(Self::MtprotoLive),
+            "live-socks5" | "session-socks5" | "monitor-socks5" => Ok(Self::LiveSocks5),
+            "live-mtproto" | "session-mtproto" | "monitor-mtproto" => Ok(Self::LiveMtproto),
             other => Err(format!(
-                "unsupported --proto '{other}' (expected socks5, socks5-live, mtproto, mtproto-faketls, mtproto-live)"
+                "unsupported --proto '{other}' (expected socks5, socks5-live, mtproto, mtproto-faketls, mtproto-live, live-socks5, live-mtproto)"
             )),
         }
     }
@@ -78,17 +84,27 @@ impl ExternalProto {
             Self::Mtproto => "mtproto",
             Self::MtprotoFakeTls => "mtproto-faketls",
             Self::MtprotoLive => "mtproto-live",
+            Self::LiveSocks5 => "live-socks5",
+            Self::LiveMtproto => "live-mtproto",
         }
     }
 
     #[inline]
     pub fn is_socks5(self) -> bool {
-        matches!(self, Self::Socks5 | Self::Socks5Live)
+        matches!(self, Self::Socks5 | Self::Socks5Live | Self::LiveSocks5)
     }
 
     #[inline]
     pub fn is_live_telegram(self) -> bool {
-        matches!(self, Self::Socks5Live | Self::MtprotoLive)
+        matches!(
+            self,
+            Self::Socks5Live | Self::MtprotoLive | Self::LiveSocks5 | Self::LiveMtproto
+        )
+    }
+
+    #[inline]
+    pub fn is_live_session(self) -> bool {
+        matches!(self, Self::LiveSocks5 | Self::LiveMtproto)
     }
 }
 
@@ -98,6 +114,7 @@ pub struct ExternalEngineOptions {
     pub secret: Option<String>,
     pub socks_auth: Option<(String, String)>,
     pub label: Option<String>,
+    pub listen_port: Option<u16>,
 }
 
 impl Default for ExternalEngineOptions {
@@ -107,6 +124,7 @@ impl Default for ExternalEngineOptions {
             secret: None,
             socks_auth: None,
             label: None,
+            listen_port: None,
         }
     }
 }
@@ -312,13 +330,14 @@ pub fn run_mirrly_so_server(
         let empty = CString::new("").unwrap();
 
         let bound_port = match proto {
-            ExternalProto::Socks5 | ExternalProto::Socks5Live => {
-                let enable_cf = i32::from(proto == ExternalProto::Socks5Live);
+            ExternalProto::Socks5 | ExternalProto::Socks5Live | ExternalProto::LiveSocks5 => {
+                let is_live = matches!(proto, ExternalProto::Socks5Live | ExternalProto::LiveSocks5);
+                let enable_cf = i32::from(is_live);
                 if let Some(p) = lib.get_raw_sym("SetCfProxyConfig") {
                     let f: FnSetCfg = std::mem::transmute(p);
                     f(enable_cf, empty.as_ptr());
                 }
-                if proto == ExternalProto::Socks5Live {
+                if is_live {
                     if let Some(p) = lib.get_raw_sym("SetFlowsealPerDcEnabled") {
                         let f: FnSetInt = std::mem::transmute(p);
                         f(1);
@@ -342,8 +361,8 @@ pub fn run_mirrly_so_server(
                 let gp: FnGetPort = std::mem::transmute(raw_port);
                 gp()
             }
-            ExternalProto::MtprotoLive => {
-                let sec_str = secret.unwrap_or(DEFAULT_FAKETLS_SECRET);
+            ExternalProto::MtprotoLive | ExternalProto::LiveMtproto => {
+                let sec_str = secret.unwrap_or(DEFAULT_PLAIN_SECRET);
                 let (_raw_hex, domain_opt) = crate::config::parse_proxy_secret_input(sec_str)
                     .ok_or_else(|| format!("invalid MTProto secret '{sec_str}'"))?;
                 let has_listen_port = lib.get_raw_sym("GetMtprotoListenPort").is_some();
@@ -386,6 +405,12 @@ pub fn run_mirrly_so_server(
                     } else {
                         port
                     };
+                    if let Some(p) = lib.get_raw_sym("SetCfProxyCacheDir") {
+                        let f: unsafe extern "C" fn(*const c_char) = std::mem::transmute(p);
+                        if let Ok(c_dir) = CString::new(std::env::temp_dir().to_string_lossy().as_ref()) {
+                            f(c_dir.as_ptr());
+                        }
+                    }
                     if let Some(p) = lib.get_raw_sym("SetFakeTlsDomain") {
                         let f: unsafe extern "C" fn(*const c_char) = std::mem::transmute(p);
                         let dom = domain_opt.as_deref().unwrap_or("");
@@ -394,9 +419,13 @@ pub fn run_mirrly_so_server(
                     } else if domain_opt.is_some() {
                         return Err("external C-FFI engine does not support ee FakeTLS secrets (missing SetFakeTlsDomain); use a dd secret".to_string());
                     }
+                    let eff_dc_ips = dc_ips
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(DEFAULT_EXT_DC_IPS);
                     let c_raw = CString::new(_raw_hex.as_str())
                         .map_err(|_| "invalid raw hex secret string")?;
-                    let c_dc = CString::new(dc_ips.unwrap_or("")).map_err(|_| "invalid dc_ips")?;
+                    let c_dc = CString::new(eff_dc_ips).map_err(|_| "invalid dc_ips")?;
                     let raw_start = lib
                         .get_raw_sym("StartProxy")
                         .ok_or_else(|| "missing StartProxy".to_string())?;
@@ -1778,6 +1807,729 @@ fn run_mtproto_window(
     }
 }
 
+struct LiveTapCounters {
+    active_conns: AtomicU64,
+    total_conns: AtomicU64,
+    failed_conns: AtomicU64,
+    bytes_up: AtomicU64,
+    bytes_down: AtomicU64,
+    ttfb_rec: parking_lot::Mutex<LatencyRecorder>,
+}
+
+impl LiveTapCounters {
+    fn new() -> Self {
+        Self {
+            active_conns: AtomicU64::new(0),
+            total_conns: AtomicU64::new(0),
+            failed_conns: AtomicU64::new(0),
+            bytes_up: AtomicU64::new(0),
+            bytes_down: AtomicU64::new(0),
+            ttfb_rec: parking_lot::Mutex::new(LatencyRecorder::new(1024)),
+        }
+    }
+}
+
+fn percent_encode_param(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            other => {
+                out.push('%');
+                out.push_str(&format!("{other:02X}"));
+            }
+        }
+    }
+    out
+}
+
+fn format_tg_deep_link(
+    proto: ExternalProto,
+    port: u16,
+    secret_full: &str,
+    auth: Option<&(String, String)>,
+) -> String {
+    if proto.is_socks5() {
+        let mut link = format!("tg://socks?server=127.0.0.1&port={port}");
+        if let Some((u, p)) = auth {
+            link.push_str("&user=");
+            link.push_str(&percent_encode_param(u));
+            link.push_str("&pass=");
+            link.push_str(&percent_encode_param(p));
+        }
+        link
+    } else {
+        format!(
+            "tg://proxy?server=127.0.0.1&port={port}&secret={}",
+            percent_encode_param(secret_full)
+        )
+    }
+}
+
+fn spawn_live_tcp_tap(
+    preferred_port: u16,
+    upstream_addr: SocketAddr,
+) -> Result<(SocketAddr, Arc<LiveTapCounters>, tokio_util::sync::CancellationToken, std::thread::JoinHandle<()>), String> {
+    let std_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], preferred_port)))
+        .or_else(|_| TcpListener::bind("127.0.0.1:0"))
+        .map_err(|e| format!("live tap bind failed: {e}"))?;
+    std_listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("live tap set_nonblocking: {e}"))?;
+    let listen_addr = std_listener
+        .local_addr()
+        .map_err(|e| format!("live tap local_addr: {e}"))?;
+
+    let counters = Arc::new(LiveTapCounters::new());
+    let counters_rt = Arc::clone(&counters);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let cancel_rt = cancel.clone();
+
+    let handle = std::thread::Builder::new()
+        .name("bench-live-tap".to_string())
+        .spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_io()
+                .enable_time()
+                .build()
+            else {
+                return;
+            };
+            rt.block_on(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let Ok(listener) = tokio::net::TcpListener::from_std(std_listener) else {
+                    return;
+                };
+                let session_t0 = Instant::now();
+                loop {
+                    tokio::select! {
+                        _ = cancel_rt.cancelled() => break,
+                        acc = listener.accept() => {
+                            let Ok((client, _)) = acc else {
+                                break;
+                            };
+                            let _ = client.set_nodelay(true);
+                            let cnt = Arc::clone(&counters_rt);
+                            let c_tok = cancel_rt.clone();
+                            tokio::spawn(async move {
+                                cnt.total_conns.fetch_add(1, Ordering::Relaxed);
+                                cnt.active_conns.fetch_add(1, Ordering::Relaxed);
+                                let up_res = tokio::select! {
+                                    _ = c_tok.cancelled() => {
+                                        cnt.active_conns.fetch_sub(1, Ordering::Relaxed);
+                                        return;
+                                    }
+                                    r = tokio::net::TcpStream::connect(upstream_addr) => r,
+                                };
+                                let upstream = match up_res {
+                                    Ok(s) => {
+                                        let _ = s.set_nodelay(true);
+                                        s
+                                    }
+                                    Err(_) => {
+                                        cnt.failed_conns.fetch_add(1, Ordering::Relaxed);
+                                        cnt.active_conns.fetch_sub(1, Ordering::Relaxed);
+                                        return;
+                                    }
+                                };
+
+                                let (mut cr, mut cw) = client.into_split();
+                                let (mut ur, mut uw) = upstream.into_split();
+                                let first_up_us = Arc::new(AtomicU64::new(0));
+                                let got_down = Arc::new(AtomicBool::new(false));
+
+                                let first_up_c2u = Arc::clone(&first_up_us);
+                                let cnt_c2u = Arc::clone(&cnt);
+                                let tok_c2u = c_tok.clone();
+                                let c2u = tokio::spawn(async move {
+                                    let mut buf = vec![0u8; 64 * 1024];
+                                    loop {
+                                        let n = tokio::select! {
+                                            _ = tok_c2u.cancelled() => break,
+                                            r = cr.read(&mut buf) => match r {
+                                                Ok(0) | Err(_) => break,
+                                                Ok(n) => n,
+                                            }
+                                        };
+                                        if first_up_c2u.load(Ordering::Relaxed) == 0 {
+                                            let now_us = session_t0.elapsed().as_micros().max(1) as u64;
+                                            let _ = first_up_c2u.compare_exchange(
+                                                0,
+                                                now_us,
+                                                Ordering::Relaxed,
+                                                Ordering::Relaxed,
+                                            );
+                                        }
+                                        if uw.write_all(&buf[..n]).await.is_err() {
+                                            break;
+                                        }
+                                        cnt_c2u.bytes_up.fetch_add(n as u64, Ordering::Relaxed);
+                                    }
+                                    let _ = uw.shutdown().await;
+                                });
+
+                                let first_up_u2c = Arc::clone(&first_up_us);
+                                let got_down_u2c = Arc::clone(&got_down);
+                                let cnt_u2c = Arc::clone(&cnt);
+                                let tok_u2c = c_tok.clone();
+                                let u2c = tokio::spawn(async move {
+                                    let mut buf = vec![0u8; 64 * 1024];
+                                    loop {
+                                        let n = tokio::select! {
+                                            _ = tok_u2c.cancelled() => break,
+                                            r = ur.read(&mut buf) => match r {
+                                                Ok(0) | Err(_) => break,
+                                                Ok(n) => n,
+                                            }
+                                        };
+                                        if !got_down_u2c.swap(true, Ordering::Relaxed) {
+                                            let up_us = first_up_u2c.load(Ordering::Relaxed);
+                                            if up_us > 0 {
+                                                let now_us = session_t0.elapsed().as_micros() as u64;
+                                                let dt_us = now_us.saturating_sub(up_us).max(50);
+                                                cnt_u2c.ttfb_rec.lock().record(Duration::from_micros(dt_us));
+                                            }
+                                        }
+                                        if cw.write_all(&buf[..n]).await.is_err() {
+                                            break;
+                                        }
+                                        cnt_u2c.bytes_down.fetch_add(n as u64, Ordering::Relaxed);
+                                    }
+                                    let _ = cw.shutdown().await;
+                                });
+
+                                let _ = tokio::join!(c2u, u2c);
+                                if !c_tok.is_cancelled()
+                                    && first_up_us.load(Ordering::Relaxed) > 0
+                                    && !got_down.load(Ordering::Relaxed)
+                                {
+                                    cnt.failed_conns.fetch_add(1, Ordering::Relaxed);
+                                }
+                                cnt.active_conns.fetch_sub(1, Ordering::Relaxed);
+                            });
+                        }
+                    }
+                }
+            });
+        })
+        .map_err(|e| format!("spawn live tap thread: {e}"))?;
+
+    Ok((listen_addr, counters, cancel, handle))
+}
+
+fn run_live_session_monitor(
+    target: &ExternalEngineTarget,
+    cfg: &BenchConfig,
+    opts: &ExternalEngineOptions,
+    secret_full: &str,
+    raw_secret_hex: &str,
+    domain: &str,
+) -> Result<BenchReport, String> {
+    let running = start_target(target, opts.proto, secret_full, raw_secret_hex, domain, None)?;
+    if opts.proto.is_socks5() {
+        if let Err(err) = preflight_socks5_ready(running.addr, opts.socks_auth.as_ref()) {
+            drop(running._guard);
+            return Err(err);
+        }
+    }
+
+    let preferred_port = opts.listen_port.unwrap_or(if opts.proto.is_socks5() {
+        10809
+    } else {
+        10810
+    });
+    let (tap_addr, counters, tap_cancel, tap_handle) =
+        spawn_live_tcp_tap(preferred_port, running.addr)?;
+
+    let proto_tag = if opts.proto.is_socks5() {
+        "socks5"
+    } else {
+        "mtproto"
+    };
+    let secret_display = if opts.proto.is_socks5() {
+        ""
+    } else {
+        secret_full
+    };
+    let tg_link = format_tg_deep_link(
+        opts.proto,
+        tap_addr.port(),
+        secret_full,
+        opts.socks_auth.as_ref(),
+    );
+    println!(
+        "[live-session] READY proto={proto_tag} host=127.0.0.1 port={} secret={secret_display} link={tg_link}",
+        tap_addr.port()
+    );
+    let _ = std::io::stdout().flush();
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_stdin = Arc::clone(&stop_flag);
+    let _ = std::thread::Builder::new()
+        .name("bench-live-stdin".to_string())
+        .spawn(move || {
+            let stdin = std::io::stdin();
+            let mut line = String::new();
+            while let Ok(n) = stdin.read_line(&mut line) {
+                if n == 0 {
+                    break;
+                }
+                let cmd = line.trim().to_ascii_lowercase();
+                if matches!(cmd.as_str(), "stop" | "finish" | "quit" | "exit") {
+                    stop_stdin.store(true, Ordering::Release);
+                    break;
+                }
+                line.clear();
+            }
+        });
+
+    let max_secs = cfg.duration_secs.unwrap_or(300).clamp(5, 7200);
+    let sample_step = adaptive_sample_interval(Duration::from_secs(max_secs));
+    let hw_start = capture_device_hardware_snapshot();
+    let proc_start = running.pid.and_then(capture_pid_resources);
+    let cores = logical_cpu_cores();
+    let t_start = Instant::now();
+    let deadline = t_start + Duration::from_secs(max_secs);
+
+    let mut prev_res = proc_start;
+    let mut prev_bytes = 0u64;
+    let mut prev_t = Instant::now();
+    let mut last_ts_t = Instant::now() - sample_step;
+
+    let mut active_secs = 0.0f64;
+    let mut active_cpu_ms = 0.0f64;
+    let mut active_ctx = 0u64;
+    let mut idle_secs = 0.0f64;
+    let mut idle_cpu_ms = 0.0f64;
+    let mut idle_ctx = 0u64;
+    let mut peak_mbps = 0.0f64;
+    let mut active_timeseries = Vec::new();
+
+    while Instant::now() < deadline && !stop_flag.load(Ordering::Acquire) {
+        std::thread::sleep(Duration::from_millis(500));
+        if stop_flag.load(Ordering::Acquire) {
+            break;
+        }
+        let now = Instant::now();
+        let dt = prev_t.elapsed().as_secs_f64().max(0.05);
+        prev_t = now;
+
+        let cur_res = running.pid.and_then(capture_pid_resources);
+        let (d_cpu_ms, d_ctx) = diff_pid_res(prev_res, cur_res);
+        if let Some(c) = cur_res {
+            prev_res = Some(c);
+        }
+
+        let up_now = counters.bytes_up.load(Ordering::Relaxed);
+        let dn_now = counters.bytes_down.load(Ordering::Relaxed);
+        let cur_bytes = up_now + dn_now;
+        let d_bytes = cur_bytes.saturating_sub(prev_bytes);
+        prev_bytes = cur_bytes;
+
+        let act_c = counters.active_conns.load(Ordering::Relaxed);
+        let tot_c = counters.total_conns.load(Ordering::Relaxed);
+        let inst_mbps = (d_bytes as f64 * 8.0) / dt / 1_000_000.0;
+        if inst_mbps > peak_mbps {
+            peak_mbps = inst_mbps;
+        }
+        let cpu_pct = (((d_cpu_ms / 1000.0) / dt) / cores) * 100.0;
+        let rss_mb = cur_res.as_ref().map(|p| p.current_rss_mb).unwrap_or(0.0);
+        let lat_snap = counters.ttfb_rec.lock().summary();
+
+        if d_bytes > 0 || act_c > 0 {
+            active_secs += dt;
+            active_cpu_ms += d_cpu_ms;
+            active_ctx = active_ctx.saturating_add(d_ctx);
+        } else {
+            idle_secs += dt;
+            idle_cpu_ms += d_cpu_ms;
+            idle_ctx = idle_ctx.saturating_add(d_ctx);
+        }
+
+        if last_ts_t.elapsed() >= sample_step {
+            last_ts_t = now;
+            active_timeseries.push(TimePoint {
+                t_ms: t_start.elapsed().as_millis() as u64,
+                mbps: inst_mbps,
+                rps: tot_c as f64 / t_start.elapsed().as_secs_f64().max(0.5),
+                cpu_pct,
+                rss_mb,
+                p99_ms: lat_snap.p99_ms,
+            });
+        }
+
+        let elapsed_s = t_start.elapsed().as_secs();
+        let pct = ((t_start.elapsed().as_secs_f64() / max_secs as f64) * 100.0).clamp(0.0, 99.0);
+        println!(
+            "[live-session] TICK pct={pct:.1}% elapsed={elapsed_s}s total={max_secs}s up={:.2}MB down={:.2}MB mbps={inst_mbps:.2} conns={act_c}/{tot_c} cpu={cpu_pct:.1}% rss={rss_mb:.1}MB p50={:.0}ms",
+            up_now as f64 / (1024.0 * 1024.0),
+            dn_now as f64 / (1024.0 * 1024.0),
+            lat_snap.p50_ms
+        );
+        let _ = std::io::stdout().flush();
+    }
+
+    tap_cancel.cancel();
+    let _ = tap_handle.join();
+    let proc_end = running.pid.and_then(capture_pid_resources);
+    let thread_count = running.pid.map(count_pid_threads).unwrap_or(0);
+    let hw_end = capture_device_hardware_snapshot();
+    let device_hardware = diff_device_hardware(&hw_start, &hw_end);
+    let total_duration_ms = t_start.elapsed().as_millis().max(100) as u64;
+    drop(running._guard);
+
+    let (os_user, os_kern, peak_rss_mb, current_rss_mb, vol_ctx, nonvol_ctx) =
+        match (proc_start, proc_end) {
+            (Some(p0), Some(p1)) => {
+                let mut du = (p1.user_cpu_ms - p0.user_cpu_ms).max(0.0);
+                let mut dk = (p1.kernel_cpu_ms - p0.kernel_cpu_ms).max(0.0);
+                let sub_total = diff_process_cpu_ms(&p0, &p1);
+                if (du + dk) < 1.0 && sub_total > 0.0 {
+                    du = sub_total * 0.68;
+                    dk = sub_total * 0.32;
+                }
+                (
+                    du,
+                    dk,
+                    p1.peak_rss_mb.max(p0.peak_rss_mb),
+                    p1.current_rss_mb,
+                    p1.voluntary_ctxt_switches
+                        .saturating_sub(p0.voluntary_ctxt_switches),
+                    p1.nonvoluntary_ctxt_switches
+                        .saturating_sub(p0.nonvoluntary_ctxt_switches),
+                )
+            }
+            (None, Some(p1)) => (
+                p1.user_cpu_ms,
+                p1.kernel_cpu_ms,
+                p1.peak_rss_mb,
+                p1.current_rss_mb,
+                p1.voluntary_ctxt_switches,
+                p1.nonvoluntary_ctxt_switches,
+            ),
+            _ => (0.0, 0.0, 0.0, 0.0, 0, 0),
+        };
+    let rss_delta_mb = proc_start
+        .map(|p0| (peak_rss_mb - p0.current_rss_mb).max(0.0))
+        .unwrap_or(0.0);
+
+    let bytes_up = counters.bytes_up.load(Ordering::Relaxed);
+    let bytes_down = counters.bytes_down.load(Ordering::Relaxed);
+    let total_bytes = bytes_up + bytes_down;
+    let total_conns = counters.total_conns.load(Ordering::Relaxed);
+    let failed_conns = counters.failed_conns.load(Ordering::Relaxed);
+    let ok_conns = total_conns.saturating_sub(failed_conns);
+    let ttfb_lat = counters.ttfb_rec.lock().summary();
+
+    let eff_active_secs = active_secs.max(0.2);
+    let eff_idle_secs = idle_secs.max(0.5);
+    let active_mb = total_bytes as f64 / (1024.0 * 1024.0);
+    let active_mbps = (total_bytes as f64 * 8.0) / eff_active_secs / 1_000_000.0;
+    let active_cpu_pct = ((active_cpu_ms / 1000.0) / eff_active_secs / cores) * 100.0;
+    let active_cpu_per_mb = if active_mb > 0.05 {
+        active_cpu_ms / active_mb
+    } else {
+        0.0
+    };
+    let active_mj = active_cpu_ms * 1.80 + (active_ctx as f64 * 0.045);
+    let idle_mj = idle_cpu_ms * 1.80 + (idle_ctx as f64 * 0.045);
+    let is_micro_traffic = active_mb < 2.0;
+    let energy_mj_per_mb = if !is_micro_traffic {
+        active_mj / active_mb.max(0.05)
+    } else {
+        0.0
+    };
+    let active_power_mw = active_mj / eff_active_secs;
+    let idle_sleep_power_mw = (idle_mj / eff_idle_secs) + 0.45;
+    let sleep_cpu_pct = ((idle_cpu_ms / 1000.0) / eff_idle_secs / cores) * 100.0;
+    let ctx_per_sec = active_ctx as f64 / eff_active_secs;
+    let idle_wakeups_per_sec = idle_ctx as f64 / eff_idle_secs;
+
+    let delivery_pct = if total_conns > 0 {
+        (ok_conns as f64 / total_conns as f64) * 100.0
+    } else {
+        0.0
+    };
+    let no_traffic = total_bytes == 0 && total_conns == 0;
+    let conn_rps = ok_conns as f64 / eff_active_secs;
+    let energy_mj_per_1k_rpc = (active_mj * 1000.0) / ok_conns.max(1) as f64;
+    let est_mah_per_100mb = if !is_micro_traffic {
+        (energy_mj_per_mb * 100.0) / 13_860.0
+    } else {
+        0.0
+    };
+    let thermal_headroom_score = (85.0 - (sleep_cpu_pct * 10.0) - (idle_wakeups_per_sec * 0.25))
+        .clamp(0.0, 100.0)
+        .round() as u32;
+    let thermal_heat_index = ((active_cpu_pct * 0.70)
+        + (active_power_mw / 160.0)
+        + (ctx_per_sec / 600.0).min(18.0))
+        .clamp(1.0, 99.0);
+
+    let energy_score = if no_traffic {
+        0
+    } else {
+        crate::bench::compute_open_energy_score(&crate::bench::OpenScoreInputs {
+            is_micro_traffic,
+            unmeasured_attach: running.pid.is_none()
+                && (os_user + os_kern) <= 0.0
+                && active_cpu_ms <= 0.0,
+            energy_mj_per_mb,
+            energy_mj_per_1k_rpc,
+            idle_sleep_power_mw,
+            sleep_wakeups_per_sec: idle_wakeups_per_sec,
+            sleep_cpu_pct,
+            thermal_headroom_score,
+            wake_pct: delivery_pct,
+            delivery_pct,
+            sustained_mbps: active_mbps,
+            rps: conn_rps,
+            p50_ms: ttfb_lat.p50_ms,
+        })
+    };
+
+    let pid_tag = running
+        .pid
+        .map(|p| format!("pid={p}, thr={}", thread_count.max(1)))
+        .unwrap_or_else(|| "pid=external".to_string());
+    let label = crate::bench::sanitize_benchmark_label(
+        &opts
+            .label
+            .clone()
+            .or_else(|| cfg.device_label.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                Path::new(&running.artifact_path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| running.artifact_path.clone())
+            }),
+    );
+
+    let mut diagnostics = vec![WeakSpotDiagnostic {
+        id: "external_pid_isolation".to_string(),
+        severity: if no_traffic {
+            "warn"
+        } else if running.pid.is_some() {
+            "pass"
+        } else {
+            "warn"
+        }
+        .to_string(),
+        title: "Live Session Monitor".to_string(),
+        detail: format!(
+            "proto={}, {pid_tag}, conns={ok_conns}/{total_conns}, traffic={:.2}MB, delivery={delivery_pct:.1}%",
+            opts.proto.as_str(),
+            active_mb
+        ),
+        metric_value: delivery_pct,
+        threshold: 95.0,
+    }];
+    if no_traffic {
+        diagnostics.push(WeakSpotDiagnostic {
+            id: "live_session_no_traffic".to_string(),
+            severity: "warn".to_string(),
+            title: "No Telegram traffic captured".to_string(),
+            detail: format!(
+                "Connect Telegram to 127.0.0.1:{} during the session to measure real chats and media.",
+                tap_addr.port()
+            ),
+            metric_value: 0.0,
+            threshold: 1.0,
+        });
+    }
+
+    let es = EnergySurvivalReport {
+        energy_score,
+        survival_score: (delivery_pct * 10.0).round().clamp(0.0, 1000.0) as u32,
+        energy_mj_per_mb,
+        energy_mj_per_1k_rpc,
+        est_mah_per_100mb,
+        idle_sleep_power_mw,
+        active_power_mw,
+        sleep_wakeups_per_sec: idle_wakeups_per_sec,
+        sleep_cpu_pct,
+        packet_delivery_pct: delivery_pct,
+        packets_sent: total_conns,
+        packets_verified: ok_conns,
+        packets_dropped: failed_conns,
+        screen_wake_survival_pct: delivery_pct,
+        wake_first_byte_p50_ms: ttfb_lat.p50_ms,
+        wake_first_byte_p99_ms: ttfb_lat.p99_ms,
+        zombie_sockets_caught: 0,
+        zombie_stalls_hit: failed_conns,
+        flowseal_4domain_balance_pct: 100.0,
+        qos_cpu_reduction_pct: 0.0,
+        qos_power_reduction_pct: 0.0,
+        thermal_headroom_score,
+        thermal_heat_index,
+        modem_radio_tail_mw: 0.0,
+        autonomous_qos_level_at_42c: 0,
+        crypto_cpu_ns_per_kb: 0.0,
+        ctx_switches_per_sec: ctx_per_sec,
+        energy_breakdown: EnergyBreakdown {
+            active_crypto_io_mj: active_mj,
+            wakeup_overhead_mj: (active_ctx as f64) * 0.045,
+            handshake_churn_mj: 0.0,
+            idle_sleep_mj: idle_mj,
+            total_mj: active_mj + idle_mj,
+        },
+        domain_flows: Vec::new(),
+        qos_tiers: vec![QosTierSnapshot {
+            qos_level: 0,
+            label: format!("Live Session ({}, {pid_tag})", opts.proto.as_str()),
+            throughput_mbps: active_mbps,
+            rps: conn_rps,
+            p99_ms: ttfb_lat.p99_ms,
+            cpu_pct: active_cpu_pct,
+            cpu_ms_per_mb: active_cpu_per_mb,
+            wakeups_per_sec: ctx_per_sec,
+            est_power_mw: active_power_mw,
+            delivery_pct,
+        }],
+    };
+
+    let transport_name = opts.proto.as_str().to_string();
+    let scenarios = vec![
+        ScenarioResult {
+            id: "ext_live_session_active".to_string(),
+            label: format!("Live {} Active Traffic", opts.proto.as_str()),
+            transport: transport_name.clone(),
+            uplink: pid_tag.clone(),
+            tls_enabled: true,
+            padding_enabled: false,
+            split_enabled: false,
+            optimistic: false,
+            duration_ms: (eff_active_secs * 1000.0) as u64,
+            bytes_tx: bytes_up,
+            bytes_rx: bytes_down,
+            throughput_mbps: active_mbps,
+            rps: conn_rps,
+            latency_p50_ms: ttfb_lat.p50_ms,
+            latency_p95_ms: ttfb_lat.p95_ms,
+            latency_p99_ms: ttfb_lat.p99_ms,
+            latency_p999_ms: ttfb_lat.p999_ms,
+            latency_max_ms: ttfb_lat.max_ms,
+            engine_cpu_ms: active_cpu_ms,
+            engine_cpu_pct: active_cpu_pct,
+            cpu_ms_per_mb: active_cpu_per_mb,
+            wakeups: active_ctx,
+            errors: failed_conns,
+            recovery_ttr_ms: Some(ttfb_lat.p95_ms),
+            pool_hits: ok_conns,
+            pool_misses: failed_conns,
+            rss_mb: current_rss_mb,
+            rss_delta_mb,
+            active_tasks_leaked: 0,
+            wakeup_rate_per_sec: ctx_per_sec,
+            timeseries: active_timeseries,
+        },
+        ScenarioResult {
+            id: "ext_live_session_idle".to_string(),
+            label: format!("Live {} Idle Phases", opts.proto.as_str()),
+            transport: transport_name,
+            uplink: "Idle".to_string(),
+            tls_enabled: false,
+            padding_enabled: false,
+            split_enabled: false,
+            optimistic: false,
+            duration_ms: (eff_idle_secs * 1000.0) as u64,
+            bytes_tx: 0,
+            bytes_rx: 0,
+            throughput_mbps: 0.0,
+            rps: 0.0,
+            latency_p50_ms: 0.0,
+            latency_p95_ms: 0.0,
+            latency_p99_ms: 0.0,
+            latency_p999_ms: 0.0,
+            latency_max_ms: 0.0,
+            engine_cpu_ms: idle_cpu_ms,
+            engine_cpu_pct: sleep_cpu_pct,
+            cpu_ms_per_mb: 0.0,
+            wakeups: idle_ctx,
+            errors: 0,
+            recovery_ttr_ms: None,
+            pool_hits: 0,
+            pool_misses: 0,
+            rss_mb: current_rss_mb,
+            rss_delta_mb: 0.0,
+            active_tasks_leaked: 0,
+            wakeup_rate_per_sec: idle_wakeups_per_sec,
+            timeseries: Vec::new(),
+        },
+    ];
+
+    let cpu_cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+
+    Ok(BenchReport {
+        schema_version: 3,
+        engine_version: format!("external-{}", opts.proto.as_str()),
+        platform: PlatformInfo {
+            os: std::env::consts::OS.to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            cpu_cores,
+            worker_threads: thread_count.max(1),
+            is_android: cfg!(target_os = "android"),
+            device_label: label,
+        },
+        config: cfg.clone(),
+        started_at_unix_ms: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0),
+        total_duration_ms,
+        summary: BenchSummary {
+            score: energy_score,
+            peak_mbps,
+            sustained_mbps: active_mbps,
+            chat_rps: conn_rps,
+            p50_ms: ttfb_lat.p50_ms,
+            p95_ms: ttfb_lat.p95_ms,
+            p99_ms: ttfb_lat.p99_ms,
+            avg_engine_cpu_pct: active_cpu_pct,
+            cpu_ms_per_mb: active_cpu_per_mb,
+            cpu_ms_per_1k_rpc: (active_cpu_ms * 1000.0) / ok_conns.max(1) as f64,
+            peak_rss_mb,
+            recovery_ttr_ms: ttfb_lat.p95_ms,
+            pool_hit_ratio: delivery_pct,
+            throttling_ratio: 1.0,
+            total_errors: failed_conns,
+            total_wakeups: active_ctx + idle_ctx,
+            offline_wakeups_per_sec: idle_wakeups_per_sec,
+            chat_starvation_ratio: 1.0,
+            max_rss_delta_mb: rss_delta_mb,
+            zombie_sockets_total: 0,
+        },
+        micro_results: Vec::new(),
+        scenarios,
+        ab_comparisons: Vec::new(),
+        live_probes: Vec::new(),
+        diagnostics,
+        hardware_offline_verified: false,
+        binary_meta: Some(BinaryArtifactMeta {
+            path: crate::bench::sanitize_artifact_display_path(&running.artifact_path),
+            sha256: running.sha256,
+            harness_mode: format!("external_pid_{}", opts.proto.as_str()),
+            exported_cffi_count: 0,
+            supports_internal_bench: false,
+        }),
+        process_metrics: Some(ProcessResourceMetrics {
+            os_cpu_user_ms: os_user,
+            os_cpu_kernel_ms: os_kern,
+            os_cpu_total_ms: os_user + os_kern,
+            peak_rss_mb,
+            voluntary_ctxt_switches: vol_ctx,
+            nonvoluntary_ctxt_switches: nonvol_ctx,
+        }),
+        energy_survival: Some(es),
+        device_hardware,
+    })
+}
+
 /// Benchmarks an arbitrary external Telegram proxy engine (Rust, Go, C, or `mirrlyengine` in a
 /// separate OS PID) across SOCKS5 or MTProto (Obfuscated2 / FakeTLS / live `req_pq_multi`),
 /// measuring CPU, kernel sys time, RSS, context switches, and hardware sensors strictly on the
@@ -1790,6 +2542,17 @@ pub fn run_external_engine_benchmark(
     let (secret_full, secret_16, domain) =
         resolve_secret_parts(opts.proto, opts.secret.as_deref())?;
     let raw_secret_hex = hex::encode(secret_16);
+
+    if opts.proto.is_live_session() {
+        return run_live_session_monitor(
+            target,
+            cfg,
+            opts,
+            &secret_full,
+            &raw_secret_hex,
+            &domain,
+        );
+    }
 
     let mut echo_addrs = Vec::new();
     let mut echo_stops = Vec::new();
@@ -1808,7 +2571,10 @@ pub fn run_external_engine_benchmark(
             mock_dc = Some((a, stop));
             Some(a)
         }
-        ExternalProto::MtprotoLive | ExternalProto::Socks5Live => None,
+        ExternalProto::MtprotoLive
+        | ExternalProto::Socks5Live
+        | ExternalProto::LiveSocks5
+        | ExternalProto::LiveMtproto => None,
     };
 
     let running = start_target(
@@ -1962,6 +2728,9 @@ pub fn run_external_engine_benchmark(
             5.0,
             50.0,
         ),
+        ExternalProto::LiveMtproto | ExternalProto::LiveSocks5 => {
+            unreachable!("live session protocols return before active_load")
+        }
     };
 
     // 2. Small Chat RPC burst (256 B)
@@ -2024,6 +2793,9 @@ pub fn run_external_engine_benchmark(
             55.0,
             28.0,
         ),
+        ExternalProto::LiveMtproto | ExternalProto::LiveSocks5 => {
+            unreachable!("live session protocols return before chat_load")
+        }
     };
 
     // 3. Idle dormancy (catches GC cycles, background timers, keepalive ticks)
@@ -2102,7 +2874,7 @@ pub fn run_external_engine_benchmark(
                     false
                 }
             }
-            ExternalProto::MtprotoLive => {
+            ExternalProto::MtprotoLive | ExternalProto::LiveMtproto | ExternalProto::LiveSocks5 => {
                 let dc_id = wake_live_dcs[wi % wake_live_dcs.len()];
                 if let Ok(mut c) = MtprotoConn::connect(
                     running.addr,
@@ -2229,27 +3001,24 @@ pub fn run_external_engine_benchmark(
         + (ctx_per_sec / 600.0).min(18.0))
         .clamp(1.0, 99.0);
 
-    let energy_term = if running.pid.is_none() && (os_user + os_kern) <= 0.0 && active_load.cpu_ms <= 0.0 {
-        // Unmeasured attach target without OS PID: neutral energy credit instead of free 300/300.
-        150.0
-    } else if is_micro_traffic {
-        300.0 / (1.0 + energy_mj_per_1k_rpc / 600.0)
-    } else {
-        300.0 / (1.0 + energy_mj_per_mb / 12.0)
-    };
-    let raw_energy_score = energy_term
-        + (250.0 / (1.0 + (idle_sleep_power_mw - 0.45).max(0.0) * 0.12))
-        + ((thermal_headroom_score as f64 / 100.0) * 200.0)
-        + (wake_pct * 1.5)
-        + delivery_pct;
-    let delivery_gate = if delivery_pct < 50.0 {
-        (delivery_pct / 50.0).clamp(0.05, 1.0)
-    } else {
-        1.0
-    };
-    let energy_score = (raw_energy_score * delivery_gate)
-        .round()
-        .clamp(0.0, 1000.0) as u32;
+    let unmeasured_attach =
+        running.pid.is_none() && (os_user + os_kern) <= 0.0 && active_load.cpu_ms <= 0.0;
+    let chat_rps_for_score = chat_load.verified as f64 / chat_load.wall_secs;
+    let energy_score = crate::bench::compute_open_energy_score(&crate::bench::OpenScoreInputs {
+        is_micro_traffic,
+        unmeasured_attach,
+        energy_mj_per_mb,
+        energy_mj_per_1k_rpc,
+        idle_sleep_power_mw,
+        sleep_wakeups_per_sec: idle_wakeups_per_sec,
+        sleep_cpu_pct,
+        thermal_headroom_score,
+        wake_pct,
+        delivery_pct,
+        sustained_mbps: active_mbps,
+        rps: chat_rps_for_score,
+        p50_ms: active_load.lat.p50_ms,
+    });
 
     let label = crate::bench::sanitize_benchmark_label(
         &opts
@@ -2636,9 +3405,41 @@ mod tests {
         assert!(ExternalProto::Socks5Live.is_socks5());
         assert!(ExternalProto::Socks5Live.is_live_telegram());
         assert!(!ExternalProto::Socks5.is_live_telegram());
+        assert_eq!(ExternalProto::parse("live-socks5").unwrap(), ExternalProto::LiveSocks5);
+        assert_eq!(ExternalProto::parse("live-mtproto").unwrap(), ExternalProto::LiveMtproto);
+        assert!(ExternalProto::LiveSocks5.is_live_session());
+        assert!(ExternalProto::LiveMtproto.is_live_session());
         for &(dc_id, addr) in LIVE_TG_DC_TARGETS {
             assert!(dc_id != 0);
             assert!(addr.parse::<SocketAddr>().is_ok(), "invalid DC target {addr}");
         }
+    }
+
+    #[test]
+    fn test_live_session_tcp_tap_counts_bytes_and_ttfb() {
+        let (echo_addr, echo_stop) = spawn_local_echo_server().unwrap();
+        let (tap_addr, counters, cancel, handle) = spawn_live_tcp_tap(0, echo_addr).unwrap();
+
+        let mut cli = TcpStream::connect(tap_addr).unwrap();
+        cli.set_nodelay(true).unwrap();
+        let msg = b"live-session-tap-payload-1234";
+        cli.write_all(msg).unwrap();
+        let mut resp = vec![0u8; msg.len()];
+        cli.read_exact(&mut resp).unwrap();
+        assert_eq!(resp, msg);
+        drop(cli);
+
+        std::thread::sleep(Duration::from_millis(40));
+        cancel.cancel();
+        let _ = handle.join();
+        echo_stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect_timeout(&echo_addr, Duration::from_millis(50));
+
+        assert_eq!(counters.total_conns.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.failed_conns.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.bytes_up.load(Ordering::Relaxed), msg.len() as u64);
+        assert_eq!(counters.bytes_down.load(Ordering::Relaxed), msg.len() as u64);
+        let lat = counters.ttfb_rec.lock().summary();
+        assert!(lat.p50_ms > 0.0, "expected recorded TTFB > 0, got {}", lat.p50_ms);
     }
 }

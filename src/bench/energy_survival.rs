@@ -1570,21 +1570,31 @@ pub fn run_energy_survival_suite(
         .clamp(0.0, 100.0)
         .round() as u32;
 
-    // Composite Energy Score (0..1000):
-    // Active efficiency (300) + Standby sleep quiescence (250) + Thermal QoS headroom (200)
-    // + Screen wake survival (150) + 4-Domain packet delivery (100)
-    let active_eff_pts = (300.0 / (1.0 + energy_mj_per_mb / 12.0)).clamp(0.0, 300.0);
-    let sleep_pts = (250.0 / (1.0 + (idle_sleep_power_mw - BASE_STANDBY_FLOOR_MW).max(0.0) * 0.15 + sleep_wu_s * 0.08))
-        .clamp(0.0, 250.0);
-    let qos_pts = ((thermal_headroom_score as f64 / 100.0) * 200.0).clamp(0.0, 200.0);
-    let wake_pts = ((screen_stats.survival_pct / 100.0) * 120.0
-        + 30.0 / (1.0 + screen_stats.wake_p99_ms * 0.02))
-    .clamp(0.0, 150.0);
-    let delivery_pts = ((packet_delivery_pct / 100.0) * 70.0 + (balance_pct / 100.0) * 30.0)
-        .clamp(0.0, 100.0);
-    let energy_score = (active_eff_pts + sleep_pts + qos_pts + wake_pts + delivery_pts)
-        .round()
-        .clamp(0.0, 1000.0) as u32;
+    let sustained_mbps_es = qos_tiers
+        .first()
+        .map(|t| t.throughput_mbps)
+        .unwrap_or(0.0);
+    let rps_es = qos_tiers.first().map(|t| t.rps).unwrap_or(0.0);
+    let es_p50_ms = active_scenarios
+        .first()
+        .map(|s| s.latency_p50_ms)
+        .unwrap_or(0.0);
+    let effective_delivery = (packet_delivery_pct * 0.7 + balance_pct * 0.3).clamp(0.0, 100.0);
+    let energy_score = crate::bench::compute_open_energy_score(&crate::bench::OpenScoreInputs {
+        is_micro_traffic: total_data_mb < 2.0,
+        unmeasured_attach: false,
+        energy_mj_per_mb,
+        energy_mj_per_1k_rpc,
+        idle_sleep_power_mw,
+        sleep_wakeups_per_sec: sleep_wu_s,
+        sleep_cpu_pct,
+        thermal_headroom_score,
+        wake_pct: screen_stats.survival_pct,
+        delivery_pct: effective_delivery,
+        sustained_mbps: sustained_mbps_es,
+        rps: rps_es,
+        p50_ms: es_p50_ms,
+    });
 
     let survival_score = ((packet_delivery_pct * 4.5)
         + (screen_stats.survival_pct * 3.5)

@@ -910,13 +910,23 @@ fn run_blackbox_ffi_proxy_thermal(
         },
     ];
 
-    let energy_score = ((300.0 / (1.0 + energy_mj_per_mb / 12.0))
-        + (250.0 / (1.0 + (idle_sleep_power_mw + modem_radio_tail_mw - 0.45).max(0.0) * 0.12))
-        + ((thermal_headroom_score as f64 / 100.0) * 200.0)
-        + (wake_pct * 1.5)
-        + delivery_pct)
-        .round()
-        .clamp(0.0, 1000.0) as u32;
+    let active_rps = active_load.verified as f64 / active_load.wall_secs;
+    let sleep_wu_s = sleep_ctx as f64 / sleep_wall;
+    let energy_score = crate::bench::compute_open_energy_score(&crate::bench::OpenScoreInputs {
+        is_micro_traffic: active_mb < 2.0,
+        unmeasured_attach: false,
+        energy_mj_per_mb,
+        energy_mj_per_1k_rpc: (active_mj * 1000.0) / ok_total.max(1) as f64,
+        idle_sleep_power_mw: idle_sleep_power_mw + modem_radio_tail_mw,
+        sleep_wakeups_per_sec: sleep_wu_s,
+        sleep_cpu_pct,
+        thermal_headroom_score,
+        wake_pct,
+        delivery_pct,
+        sustained_mbps: active_mbps,
+        rps: active_rps,
+        p50_ms: active_load.lat.p50_ms,
+    });
 
     let es = EnergySurvivalReport {
         energy_score,
@@ -930,7 +940,7 @@ fn run_blackbox_ffi_proxy_thermal(
         },
         idle_sleep_power_mw,
         active_power_mw,
-        sleep_wakeups_per_sec: sleep_ctx as f64 / sleep_wall,
+        sleep_wakeups_per_sec: sleep_wu_s,
         sleep_cpu_pct,
         packet_delivery_pct: delivery_pct,
         packets_sent: sent_total,

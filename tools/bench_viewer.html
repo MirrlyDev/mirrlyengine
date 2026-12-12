@@ -1435,18 +1435,18 @@
     const lblB = reportB ? labelForReport(reportB, 'B') : 'B';
 
     if (esA && esB) {
-      $('energySurvivalNote').textContent = `Energy ${esA.energy_score}/1000 против ${esB.energy_score}/1000 · Survival ${esA.survival_score}/1000 против ${esB.survival_score}/1000`;
+      $('energySurvivalNote').textContent = `Energy ${esA.energy_score} против ${esB.energy_score} (эталон 1000) · Survival ${esA.survival_score}/1000 против ${esB.survival_score}/1000`;
     } else {
-      $('energySurvivalNote').textContent = `Energy Score ${base.energy_score}/1000 · Survival Score ${base.survival_score}/1000 · 4 домена Flowseal`;
+      $('energySurvivalNote').textContent = `Energy ${base.energy_score} (эталон 1000) · Survival ${base.survival_score}/1000 · 4 домена Flowseal`;
     }
 
     const kpis = [
       {
         label: 'Индекс энергии',
-        val: esA && esB ? `${esA.energy_score} против ${esB.energy_score}` : `${base.energy_score} / 1000`,
+        val: esA && esB ? `${esA.energy_score} против ${esB.energy_score}` : `${base.energy_score} б.`,
         sub: esA && esB
           ? fmtDeltaTag(deltaPct(esA.energy_score, esB.energy_score), true) + ` · Выживание ${esA.survival_score}/${esB.survival_score}`
-          : `Выживаемость ${base.survival_score} / 1000`
+          : (base.energy_score > 1000 ? `+${base.energy_score - 1000} сверх эталона 1000 · Выживание ${base.survival_score}/1000` : `Эталон 1000 · Выживание ${base.survival_score}/1000`)
       },
       (esA && esB ? (esA.energy_mj_per_mb <= 0 && esB.energy_mj_per_mb <= 0) : ((base.energy_mj_per_mb || 0) <= 0))
         ? {
@@ -1513,7 +1513,7 @@
       const subMbpsRow = Math.max(sAm, sBm) > 0 && Math.max(sAm, sBm) < 1.0;
       const rowsDef = [
         { name: 'Индекс стенда · общий балл (из 1060)', a: reportA.summary?.score || 0, b: reportB.summary?.score || 0, d: 0, higher: true, unit: ' б.' },
-        { name: 'Индекс энергоэффективности · из 1000', a: esA.energy_score, b: esB.energy_score, d: 0, higher: true, unit: ' б.' },
+        { name: 'Индекс энергоэффективности · эталон 1000', a: esA.energy_score, b: esB.energy_score, d: 0, higher: true, unit: ' б.' },
         { name: 'Индекс выживаемости и доставки · из 1000', a: esA.survival_score, b: esB.survival_score, d: 0, higher: true, unit: ' б.' },
         ...(esA.energy_mj_per_mb > 0 || esB.energy_mj_per_mb > 0 ? [{ name: 'Удельная энергия трафика мДж/МБ', a: esA.energy_mj_per_mb, b: esB.energy_mj_per_mb, d: 2, higher: false, unit: ' мДж' }] : []),
         ...(esA.est_mah_per_100mb > 0 || esB.est_mah_per_100mb > 0 ? [{ name: 'Расход батареи на 100 МБ', a: esA.est_mah_per_100mb, b: esB.est_mah_per_100mb, d: 2, higher: false, unit: ' mAh' }] : []),

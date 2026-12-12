@@ -39,8 +39,9 @@ fn print_help() {
            --engine <spec>                             Benchmark any proxy engine in an isolated PID\n\
            --engine-a <spec>                           Engine A spec for head-to-head cross-engine comparison\n\
            --engine-b <spec>                           Engine B spec for head-to-head cross-engine comparison\n\
-           --proto <socks5|socks5-live|mtproto|mtproto-faketls|mtproto-live>\n\
+           --proto <socks5|socks5-live|live-socks5|mtproto|mtproto-faketls|mtproto-live|live-mtproto>\n\
                                                        Protocol driver for --engine (default: socks5)\n\
+           --listen-port <port>                        Local port for live-socks5 / live-mtproto tap\n\
            --secret <hex>                              MTProto dd/ee secret hex for --engine\n\
            --socks-auth <user:pass>                    Optional SOCKS5 credentials for --engine\n\
            --label-a <name>                            Override label for binary/engine A\n\
@@ -342,7 +343,7 @@ fn print_report_summary(report: &BenchReport) {
 
     if let Some(ref es) = report.energy_survival {
         println!(
-            "\n=== Energy & Survival Report (Energy: {}/1000 | Survival: {}/1000) ===",
+            "\n=== Energy & Survival Report (Energy: {} [ref 1000] | Survival: {}/1000) ===",
             es.energy_score, es.survival_score
         );
         let mah_str = if es.est_mah_per_100mb > 0.0 {
@@ -788,6 +789,7 @@ fn main() {
     let mut proto = ExternalProto::Socks5;
     let mut secret: Option<String> = None;
     let mut socks_auth: Option<(String, String)> = None;
+    let mut listen_port: Option<u16> = None;
     let mut serve_mirrly_so: Option<PathBuf> = None;
     let mut serve_port_bind: u16 = 0;
     let mut serve_dc_ips: Option<String> = None;
@@ -915,6 +917,12 @@ fn main() {
                 i += 1;
                 if let Some(v) = args.get(i) {
                     secret = Some(v.clone());
+                }
+            }
+            "--listen-port" => {
+                i += 1;
+                if let Some(v) = args.get(i).and_then(|s| s.parse::<u16>().ok()) {
+                    listen_port = Some(v);
                 }
             }
             "--socks-auth" => {
@@ -1047,6 +1055,7 @@ fn main() {
             secret: secret.clone(),
             socks_auth: socks_auth.clone(),
             label: label_a.clone().or_else(|| cfg.device_label.clone()),
+            listen_port,
         };
         println!(
             "[1/2] Benchmarking Engine A: {}",
@@ -1070,6 +1079,7 @@ fn main() {
             secret: secret.clone(),
             socks_auth: socks_auth.clone(),
             label: label_b.clone().or_else(|| cfg.device_label.clone()),
+            listen_port,
         };
         println!(
             "[2/2] Benchmarking Engine B: {}",
@@ -1130,6 +1140,7 @@ fn main() {
             secret: secret.clone(),
             socks_auth: socks_auth.clone(),
             label: cfg.device_label.clone(),
+            listen_port,
         };
         let mut report = match run_external_engine_benchmark(&tgt, &cfg, &opts) {
             Ok(r) => r,
