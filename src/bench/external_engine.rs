@@ -356,9 +356,12 @@ unsafe fn apply_json_overrides_to_loaded_so(lib: &DynamicLibrary, raw_json: &str
         }
     }
     for (key, sym) in [
+        ("worker_threads", "SetRuntimeWorkerThreads"),
         ("socks5_uplink_mode", "SetSocks5UplinkMode"),
         ("media_gateway_mode", "SetMediaGatewayMode"),
         ("battery_qos_level", "SetBatteryQoSLevel"),
+        ("tcp_mss", "SetTcpMss"),
+        ("zombie_pool_max_age_secs", "SetZombiePoolMaxAgeSecs"),
         ("mtproto_pool_size", "SetPoolSize"),
         ("pool_size", "SetPoolSize"),
         ("proxy_protocol", "SetProxyProtocol"),
@@ -367,6 +370,20 @@ unsafe fn apply_json_overrides_to_loaded_so(lib: &DynamicLibrary, raw_json: &str
             if let Some(p) = lib.get_raw_sym(sym) {
                 let f: FnSetInt = std::mem::transmute(p);
                 f(v);
+            }
+        }
+    }
+    type FnSetStr = unsafe extern "C" fn(*const c_char);
+    for (key, sym) in [
+        ("doh_mode", "SetDohMode"),
+        ("tls_fingerprint", "SetTlsFingerprintProfile"),
+    ] {
+        if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {
+            if let Ok(cs) = CString::new(s.trim()) {
+                if let Some(p) = lib.get_raw_sym(sym) {
+                    let f: FnSetStr = std::mem::transmute(p);
+                    f(cs.as_ptr());
+                }
             }
         }
     }

@@ -1080,10 +1080,12 @@ async fn bridge_h2_core(
         effective_dc: i32,
         net_gen: u64,
         base_domain: &str,
+        scope: ProtoScope,
         stats: &'static Stats,
         reply_tx: &mpsc::Sender<Vec<u8>>,
         session_cancel: &CancellationToken,
     ) -> bool {
+        let is_global_stats = std::ptr::eq(stats, &*crate::config::STATS);
         match done.result {
             Ok(resp) => {
                 if !resp.is_empty() {
@@ -1098,6 +1100,14 @@ async fn bridge_h2_core(
                                 effective_dc,
                                 true,
                                 base_domain,
+                            );
+                        }
+                        if is_global_stats {
+                            crate::autopilot::record_plane_outcome(
+                                effective_dc,
+                                true,
+                                true,
+                                resp.len() as u64,
                             );
                         }
                     }
@@ -1119,6 +1129,18 @@ async fn bridge_h2_core(
                     BALANCER
                         .write()
                         .record_failure(net_gen, effective_dc, true, base_domain);
+                }
+                if is_global_stats
+                    && !session_cancel.is_cancelled()
+                    && !crate::network_profile::is_network_offline()
+                {
+                    crate::autopilot::record_plane_outcome(effective_dc, true, false, 0);
+                    let mode_str = if scope == ProtoScope::Socks5 {
+                        "socks5"
+                    } else {
+                        "mtproto"
+                    };
+                    crate::autopilot::maybe_detect_native_network_change(mode_str);
                 }
                 session_cancel.cancel();
                 false
@@ -1195,6 +1217,7 @@ async fn bridge_h2_core(
                             effective_dc,
                             net_gen,
                             &base_domain,
+                            scope,
                             stats,
                             &reply_tx,
                             &session_cancel,
@@ -1242,6 +1265,7 @@ async fn bridge_h2_core(
                                 effective_dc,
                                 net_gen,
                                 &base_domain,
+                                scope,
                                 stats,
                                 &reply_tx,
                                 &session_cancel,
@@ -1334,6 +1358,7 @@ async fn bridge_h2_core(
                             effective_dc,
                             net_gen,
                             &base_domain,
+                            scope,
                             stats,
                             &reply_tx,
                             &session_cancel,

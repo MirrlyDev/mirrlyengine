@@ -874,15 +874,29 @@ fn autopilot_three_modes_and_unified_settings_json_contract() {
     unsafe { FreeString(schema_ptr) };
     let schema: serde_json::Value = serde_json::from_str(&schema_str).expect("valid schema JSON");
     assert_eq!(schema["schema_version"], 1);
-    assert!(schema["knobs"].as_array().is_some_and(|a| a.len() >= 20));
+    let knobs = schema["knobs"].as_array().expect("knobs array");
+    assert!(knobs.len() >= 30);
+    let tls_knob = knobs.iter().find(|k| k["key"] == "tls_enabled").expect("tls_enabled knob");
+    assert_eq!(tls_knob["default"], false);
+    for expected_key in [
+        "ip_family_preference",
+        "happy_eyeballs_delay_ms",
+        "websocket_keep_alive_seconds",
+        "transport_alpn_mode",
+    ] {
+        assert!(
+            knobs.iter().any(|k| k["key"] == expected_key),
+            "missing schema knob {expected_key}"
+        );
+    }
 
-    // 3. ApplyEngineSettingsJson roundtrip & invalid input handling
+    // 3. ApplyEngineSettingsJson exact count + new Auto-Pilot knobs roundtrip & invalid input handling
     let patch = CString::new(
-        r#"{"autopilot_mode":0,"tls_fingerprint":"firefox","doh_mode":"adguard","tcp_mss":1360,"socks5_optimistic":false}"#,
+        r#"{"autopilot_mode":0,"tls_fingerprint":"firefox","transport_alpn_mode":"http80","doh_mode":"adguard","ip_family_preference":"IPV4_ONLY","happy_eyeballs_delay_ms":150,"websocket_keep_alive_seconds":45,"tcp_mss":1360,"socks5_optimistic":false}"#,
     )
     .unwrap();
     let count = unsafe { ApplyEngineSettingsJson(patch.as_ptr()) };
-    assert!(count >= 5, "expected >= 5 keys applied, got {count}");
+    assert_eq!(count, 9, "expected exact 9 keys applied, got {count}");
     assert_eq!(GetAutoPilotMode(), 0);
     assert_eq!(GetTcpMss(), 1360);
     assert_eq!(IsSocks5Optimistic(), 0);
@@ -893,11 +907,56 @@ fn autopilot_three_modes_and_unified_settings_json_contract() {
     let got: serde_json::Value = serde_json::from_str(&got_str).expect("valid settings JSON");
     assert_eq!(got["autopilot_mode"], 0);
     assert_eq!(got["tls_fingerprint"], "firefox");
+    assert_eq!(got["transport_alpn_mode"], "http80");
     assert_eq!(got["doh_mode"], "adguard");
+    assert_eq!(got["ip_family_preference"], "IPV4_ONLY");
+    assert_eq!(got["happy_eyeballs_delay_ms"], 150);
+    assert_eq!(got["websocket_keep_alive_seconds"], 45);
     assert_eq!(got["tcp_mss"], 1360);
     assert_eq!(got["socks5_optimistic"], false);
+
+    // 4. Stats JSON exposes 3-plane + emergency rescue telemetry
+    let stats_ptr = GetStatsJson();
+    assert!(!stats_ptr.is_null());
+    let stats_str = unsafe { CStr::from_ptr(stats_ptr) }.to_string_lossy().into_owned();
+    unsafe { FreeString(stats_ptr) };
+    let stats_val: serde_json::Value = serde_json::from_str(&stats_str).expect("valid stats JSON");
+    assert!(stats_val["emergency_rescue_actions"].is_array());
+    assert!(stats_val["emergency_rescue_recovered"].is_boolean());
+    assert!(stats_val["plane_chats_alive"].is_u64());
+    assert!(stats_val["plane_media_alive"].is_u64());
+    assert!(stats_val["runtime_escalation_attempts"].is_u64());
+    assert!(stats_val["device_temp_tenths_c"].is_i64());
+    assert!(stats_val["current_draw_ma"].is_i64());
 
     let bad = CString::new("not valid json").unwrap();
     assert_eq!(unsafe { ApplyEngineSettingsJson(bad.as_ptr()) }, -1);
     assert_eq!(unsafe { ApplyEngineSettingsJson(std::ptr::null()) }, -1);
+}
+
+#[test]
+fn stop_proxy_cancels_active_autopilot_calibration() {
+    let _lock = FFI_TEST_LOCK.lock();
+    let _cleanup = ProxyCleanupGuard;
+    let prev_mode = GetAutoPilotMode();
+    SetAutoPilotMode(1);
+
+    let host = CString::new("127.0.0.1").unwrap();
+    let rc = unsafe { StartSocks5Proxy(host.as_ptr(), 0, 0) };
+    assert_eq!(rc, 0, "ephemeral SOCKS5 start failed");
+
+    let key = CString::new("stop-cancel-test").unwrap();
+    let mode = CString::new("socks5").unwrap();
+    let cal_rc = unsafe { StartAutoCalibration(key.as_ptr(), mode.as_ptr(), 1, 30_000) };
+    assert_eq!(cal_rc, 0);
+
+    StopProxy();
+    let status_ptr = GetAutoCalibrationStatusJson();
+    assert!(!status_ptr.is_null());
+    let status_str = unsafe { CStr::from_ptr(status_ptr) }.to_string_lossy().into_owned();
+    unsafe { FreeString(status_ptr) };
+    let status_val: serde_json::Value = serde_json::from_str(&status_str).expect("valid status");
+    assert_ne!(status_val["state"], "running", "StopProxy must cancel running calibration");
+
+    SetAutoPilotMode(prev_mode);
 }

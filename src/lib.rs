@@ -49,6 +49,11 @@ pub fn is_any_proxy_running() -> bool {
     MTPROTO_RUNNING.load(Ordering::Acquire) || SOCKS5_RUNNING.load(Ordering::Acquire)
 }
 
+#[inline]
+pub(crate) fn try_runtime_handle() -> Option<tokio::runtime::Handle> {
+    RUNTIME.get().map(|rt| rt.handle().clone())
+}
+
 fn mark_engine_started() {
     ENGINE_STARTED_AT.get_or_init(Instant::now);
 }
@@ -213,6 +218,14 @@ pub fn build_stats_json() -> String {
             serde_json::json!(ap_snap.emergency_rescue_reason),
         );
         map.insert(
+            "emergency_rescue_actions".to_string(),
+            serde_json::json!(ap_snap.emergency_rescue_actions),
+        );
+        map.insert(
+            "emergency_rescue_recovered".to_string(),
+            serde_json::json!(ap_snap.emergency_rescue_recovered),
+        );
+        map.insert(
             "plane_network_online".to_string(),
             serde_json::json!(ap_snap.plane_health.network_online),
         );
@@ -221,12 +234,32 @@ pub fn build_stats_json() -> String {
             serde_json::json!(ap_snap.plane_health.chats_ok),
         );
         map.insert(
+            "plane_chats_alive".to_string(),
+            serde_json::json!(ap_snap.plane_health.chats_alive_count),
+        );
+        map.insert(
+            "plane_chats_consecutive_fails".to_string(),
+            serde_json::json!(ap_snap.plane_health.chats_consecutive_fails),
+        );
+        map.insert(
             "plane_media_ok".to_string(),
             serde_json::json!(ap_snap.plane_health.media_ok),
         );
         map.insert(
+            "plane_media_alive".to_string(),
+            serde_json::json!(ap_snap.plane_health.media_alive_count),
+        );
+        map.insert(
+            "plane_media_consecutive_fails".to_string(),
+            serde_json::json!(ap_snap.plane_health.media_consecutive_fails),
+        );
+        map.insert(
             "escalation_round".to_string(),
             serde_json::json!(ap_snap.plane_health.escalation_round),
+        );
+        map.insert(
+            "runtime_escalation_attempts".to_string(),
+            serde_json::json!(ap_snap.plane_health.runtime_escalation_attempts),
         );
         map.insert(
             "route_fingerprint".to_string(),
@@ -235,6 +268,14 @@ pub fn build_stats_json() -> String {
         map.insert(
             "power_telemetry_source".to_string(),
             serde_json::json!(config::get_power_telemetry_source()),
+        );
+        map.insert(
+            "device_temp_tenths_c".to_string(),
+            serde_json::json!(telemetry.temp_tenths_c),
+        );
+        map.insert(
+            "current_draw_ma".to_string(),
+            serde_json::json!(telemetry.current_now_ma),
         );
         map.insert(
             "socks5_optimistic_enabled".to_string(),
@@ -711,6 +752,9 @@ pub extern "C" fn StopMtprotoProxy() -> c_int {
             pool.close_all().await;
         });
     }
+    if !is_any_proxy_running() {
+        autopilot::cancel_auto_calibration();
+    }
     0
 }
 
@@ -725,6 +769,9 @@ pub extern "C" fn StopSocks5Proxy() -> c_int {
     }
     socks5::clear_socks5_warm_pool();
     socks5::clear_socks5_demand();
+    if !is_any_proxy_running() {
+        autopilot::cancel_auto_calibration();
+    }
     0
 }
 
@@ -1840,35 +1887,39 @@ pub fn build_engine_settings_schema_json() -> String {
     let schema = serde_json::json!({
         "schema_version": 1,
         "knobs": [
-            {"key":"autopilot_mode","label":"Режим Автопилота","group":"autopilot","kind":"enum","default":1,"options":["0","1","2"],"managed_by_autopilot":false,"requires_restart":false},
-            {"key":"worker_threads","label":"Потоки Tokio","group":"runtime","kind":"int","default":0,"min":0,"max":16,"managed_by_autopilot":false,"requires_restart":true},
-            {"key":"battery_qos_level","label":"Battery QoS","group":"power","kind":"enum","default":0,"options":["0","1","2"],"managed_by_autopilot":false,"requires_restart":false},
-            {"key":"tls_enabled","label":"TLS шифрование","group":"tls","kind":"bool","default":true,"managed_by_autopilot":true,"requires_restart":false},
-            {"key":"tls_fingerprint","label":"TLS Fingerprint","group":"tls","kind":"enum","default":"chrome","options":["chrome","firefox","safari","ios","randomized"],"managed_by_autopilot":true,"requires_restart":false},
+            {"key":"autopilot_mode","label":"Auto-Pilot Mode","group":"autopilot","kind":"enum","default":1,"options":["0","1","2"],"managed_by_autopilot":false,"requires_restart":false},
+            {"key":"worker_threads","label":"Tokio Worker Threads","group":"runtime","kind":"int","default":0,"min":0,"max":16,"managed_by_autopilot":false,"requires_restart":true},
+            {"key":"battery_qos_level","label":"Battery QoS Level","group":"power","kind":"enum","default":0,"options":["0","1","2"],"managed_by_autopilot":false,"requires_restart":false},
+            {"key":"tls_enabled","label":"TLS Encryption","group":"tls","kind":"bool","default":false,"managed_by_autopilot":true,"requires_restart":false},
+            {"key":"tls_fingerprint","label":"TLS Fingerprint Profile","group":"tls","kind":"enum","default":"chrome","options":["chrome","firefox","safari","ios","randomized"],"managed_by_autopilot":true,"requires_restart":false},
+            {"key":"transport_alpn_mode","label":"Transport ALPN Mode","group":"tls","kind":"enum","default":"ws_http11","options":["ws_http11","http80"],"managed_by_autopilot":true,"requires_restart":false},
             {"key":"tls_client_hello_split","label":"Split ClientHello SNI","group":"dpi","kind":"bool","default":true,"managed_by_autopilot":true,"requires_restart":false},
-            {"key":"tls_split_all_domains","label":"Split всех доменов","group":"dpi","kind":"bool","default":true,"managed_by_autopilot":true,"requires_restart":false},
-            {"key":"tls_split_mode","label":"Режим Split","group":"dpi","kind":"enum","default":"sni_mid","options":["sni_mid","byte_2","byte_5","multisplit"],"managed_by_autopilot":true,"requires_restart":false},
-            {"key":"tls_split_delay_ms","label":"Задержка Split ms","group":"dpi","kind":"int","default":0,"min":0,"max":100,"managed_by_autopilot":true,"requires_restart":false},
-            {"key":"tls_record_fragment","label":"Фрагментация TLS записей","group":"dpi","kind":"bool","default":false,"managed_by_autopilot":true,"requires_restart":false},
+            {"key":"tls_split_all_domains","label":"Split All Domains","group":"dpi","kind":"bool","default":true,"managed_by_autopilot":true,"requires_restart":false},
+            {"key":"tls_split_mode","label":"TLS Split Mode","group":"dpi","kind":"enum","default":"sni_mid","options":["sni_mid","byte_2","byte_5","multisplit"],"managed_by_autopilot":true,"requires_restart":false},
+            {"key":"tls_split_delay_ms","label":"TLS Split Delay ms","group":"dpi","kind":"int","default":0,"min":0,"max":100,"managed_by_autopilot":true,"requires_restart":false},
+            {"key":"tls_record_fragment","label":"TLS Record Fragmentation","group":"dpi","kind":"bool","default":false,"managed_by_autopilot":true,"requires_restart":false},
             {"key":"tls_record_padding","label":"TLS Record Padding","group":"dpi","kind":"bool","default":false,"managed_by_autopilot":true,"requires_restart":false},
             {"key":"ws_http_fallback","label":"HTTP 80 Fallback","group":"dpi","kind":"bool","default":true,"managed_by_autopilot":true,"requires_restart":false},
-            {"key":"doh_mode","label":"Резолвер DoH","group":"dns","kind":"enum","default":"auto","options":["auto","system_only","yandex","adguard","cloudflare_clean","comss"],"managed_by_autopilot":true,"requires_restart":false},
-            {"key":"flowseal_per_dc_enabled","label":"Flowseal Per-DC изоляция","group":"routing","kind":"bool","default":true,"managed_by_autopilot":true,"requires_restart":false},
-            {"key":"socks5_uplink_mode","label":"SOCKS5 Uplink","group":"routing","kind":"enum","default":0,"options":["0","1"],"managed_by_autopilot":true,"requires_restart":false},
+            {"key":"doh_mode","label":"DoH Resolver Mode","group":"dns","kind":"enum","default":"auto","options":["auto","system_only","yandex","adguard","cloudflare_clean","comss"],"managed_by_autopilot":true,"requires_restart":false},
+            {"key":"ip_family_preference","label":"IP Family Preference","group":"network","kind":"enum","default":"DUAL_STACK","options":["DUAL_STACK","IPV4_ONLY","IPV6_FIRST"],"managed_by_autopilot":true,"requires_restart":false},
+            {"key":"happy_eyeballs_delay_ms","label":"Happy Eyeballs Delay ms","group":"network","kind":"int","default":0,"min":0,"max":1000,"managed_by_autopilot":true,"requires_restart":false},
+            {"key":"websocket_keep_alive_seconds","label":"WebSocket Keep-Alive s","group":"network","kind":"int","default":60,"min":0,"max":120,"managed_by_autopilot":true,"requires_restart":false},
+            {"key":"flowseal_per_dc_enabled","label":"Flowseal Per-DC Isolation","group":"routing","kind":"bool","default":true,"managed_by_autopilot":true,"requires_restart":false},
+            {"key":"socks5_uplink_mode","label":"SOCKS5 Uplink Mode","group":"routing","kind":"enum","default":0,"options":["0","1"],"managed_by_autopilot":true,"requires_restart":false},
             {"key":"socks5_optimistic","label":"SOCKS5 Optimistic 0-RTT","group":"routing","kind":"bool","default":true,"managed_by_autopilot":true,"requires_restart":false},
             {"key":"media_cdn_stripe","label":"Media CDN Stripe","group":"media","kind":"bool","default":true,"managed_by_autopilot":true,"requires_restart":false},
             {"key":"socks5_safe_media_handshake","label":"Safe Media Handshake","group":"media","kind":"bool","default":true,"managed_by_autopilot":true,"requires_restart":false},
             {"key":"media_gateway_mode","label":"Media Gateway Mode","group":"media","kind":"enum","default":0,"options":["0","1","2"],"managed_by_autopilot":true,"requires_restart":false},
             {"key":"tcp_nodelay","label":"TCP_NODELAY","group":"socket","kind":"bool","default":true,"managed_by_autopilot":true,"requires_restart":false},
             {"key":"tcp_mss","label":"TCP MSS Clamp","group":"socket","kind":"int","default":0,"min":-1,"max":1460,"managed_by_autopilot":true,"requires_restart":false},
-            {"key":"socket_buffer_ceiling","label":"Потолок буфера сокета","group":"socket","kind":"int","default":2097152,"min":32768,"max":8388608,"managed_by_autopilot":true,"requires_restart":false},
-            {"key":"socket_recv_buf","label":"SO_RCVBUF байт","group":"socket","kind":"int","default":0,"min":0,"max":8388608,"managed_by_autopilot":true,"requires_restart":false},
-            {"key":"socket_send_buf","label":"SO_SNDBUF байт","group":"socket","kind":"int","default":0,"min":0,"max":8388608,"managed_by_autopilot":true,"requires_restart":false},
+            {"key":"socket_buffer_ceiling","label":"Socket Buffer Ceiling B","group":"socket","kind":"int","default":2097152,"min":32768,"max":8388608,"managed_by_autopilot":true,"requires_restart":false},
+            {"key":"socket_recv_buf","label":"SO_RCVBUF B","group":"socket","kind":"int","default":0,"min":0,"max":8388608,"managed_by_autopilot":true,"requires_restart":false},
+            {"key":"socket_send_buf","label":"SO_SNDBUF B","group":"socket","kind":"int","default":0,"min":0,"max":8388608,"managed_by_autopilot":true,"requires_restart":false},
             {"key":"mtproto_pool_size","label":"MTProto Standby Pool","group":"pool","kind":"int","default":2,"min":1,"max":4,"managed_by_autopilot":true,"requires_restart":false},
             {"key":"zombie_pool_max_age_secs","label":"Zombie Pool Max Age s","group":"pool","kind":"int","default":0,"min":0,"max":300,"managed_by_autopilot":true,"requires_restart":false},
             {"key":"dial_throttling","label":"Dial Throttling","group":"pool","kind":"bool","default":true,"managed_by_autopilot":true,"requires_restart":false},
             {"key":"cf_proxy_enabled","label":"CF/Flowseal Uplink","group":"routing","kind":"bool","default":true,"managed_by_autopilot":false,"requires_restart":false},
-            {"key":"cf_user_domain","label":"Cloudflare Worker Домен","group":"routing","kind":"string","default":"","managed_by_autopilot":false,"requires_restart":false}
+            {"key":"cf_user_domain","label":"Cloudflare Worker Domain","group":"routing","kind":"string","default":"","managed_by_autopilot":false,"requires_restart":false}
         ]
     });
     schema.to_string()
@@ -1877,6 +1928,7 @@ pub fn build_engine_settings_schema_json() -> String {
 pub fn build_engine_settings_json() -> String {
     let mode = autopilot::get_auto_pilot_mode();
     let user_domain = CFPROXY.read().user_domain.clone();
+    let net_prof = network_profile::get_profile();
     let settings = serde_json::json!({
         "autopilot_mode": mode,
         "autopilot_mode_name": autopilot::auto_pilot_mode_name(mode),
@@ -1884,6 +1936,7 @@ pub fn build_engine_settings_json() -> String {
         "effective_worker_threads": effective_runtime_worker_threads(),
         "tls_enabled": ws::is_tls_enabled(),
         "tls_fingerprint": config::get_tls_fingerprint_profile(),
+        "transport_alpn_mode": config::get_transport_alpn_mode_str(),
         "tls_client_hello_split": ws::is_tls_client_hello_split_enabled(),
         "tls_split_all_domains": config::is_tls_split_all_domains_enabled(),
         "tls_split_mode": config::get_tls_split_mode_str(),
@@ -1891,6 +1944,9 @@ pub fn build_engine_settings_json() -> String {
         "tls_record_fragment": config::is_tls_record_fragment_enabled(),
         "tls_record_padding": ws::is_tls_record_padding_enabled(),
         "doh_mode": config::get_doh_mode_str(),
+        "ip_family_preference": net_prof.ip_family_preference,
+        "happy_eyeballs_delay_ms": net_prof.happy_eyeballs_delay_ms,
+        "websocket_keep_alive_seconds": net_prof.websocket_keep_alive_seconds,
         "ws_http_fallback": config::is_ws_http_fallback_enabled(),
         "socks5_uplink_mode": config::get_socks5_uplink_mode(),
         "socks5_optimistic": SOCKS5_OPTIMISTIC_RESPONSE.load(Ordering::Relaxed),
@@ -1988,6 +2044,10 @@ pub fn apply_engine_settings_json(json: &str) -> Result<usize, String> {
             }
         }
     }
+    if let Some(v) = obj.get("transport_alpn_mode").and_then(|x| x.as_str()) {
+        config::set_transport_alpn_mode_str(v);
+        applied += 1;
+    }
     if let Some(v) = obj.get("tls_client_hello_split") {
         if let Some(b) = json_val_as_bool(v) {
             SetTlsClientHelloSplitEnabled(i32::from(b));
@@ -2018,7 +2078,15 @@ pub fn apply_engine_settings_json(json: &str) -> Result<usize, String> {
             .unwrap_or_else(config::is_tls_record_fragment_enabled);
         if let Ok(cs) = CString::new(mode_str.trim()) {
             unsafe { SetTlsSplitOptions(cs.as_ptr(), delay as c_int, i32::from(frag)) };
-            applied += 1;
+            if obj.get("tls_split_mode").and_then(|x| x.as_str()).is_some() {
+                applied += 1;
+            }
+            if obj.get("tls_split_delay_ms").and_then(json_val_as_i64).is_some() {
+                applied += 1;
+            }
+            if obj.get("tls_record_fragment").and_then(json_val_as_bool).is_some() {
+                applied += 1;
+            }
         }
     }
     if let Some(v) = obj.get("tls_record_padding") {
@@ -2038,6 +2106,28 @@ pub fn apply_engine_settings_json(json: &str) -> Result<usize, String> {
             unsafe { SetDohMode(cs.as_ptr()) };
             applied += 1;
         }
+    }
+    if obj.contains_key("ip_family_preference")
+        || obj.contains_key("happy_eyeballs_delay_ms")
+        || obj.contains_key("websocket_keep_alive_seconds")
+    {
+        let mut net_prof = network_profile::get_profile();
+        if let Some(v) = obj.get("ip_family_preference").and_then(|x| x.as_str()) {
+            net_prof.ip_family_preference = v.trim().to_string();
+            applied += 1;
+        }
+        if let Some(n) = obj.get("happy_eyeballs_delay_ms").and_then(json_val_as_i64) {
+            net_prof.happy_eyeballs_delay_ms = n.clamp(0, 1000) as u64;
+            applied += 1;
+        }
+        if let Some(n) = obj
+            .get("websocket_keep_alive_seconds")
+            .and_then(json_val_as_i64)
+        {
+            net_prof.websocket_keep_alive_seconds = n.clamp(0, 120) as u64;
+            applied += 1;
+        }
+        network_profile::apply_profile(net_prof);
     }
     if let Some(v) = obj.get("flowseal_per_dc_enabled") {
         if let Some(b) = json_val_as_bool(v) {
@@ -2094,16 +2184,17 @@ pub fn apply_engine_settings_json(json: &str) -> Result<usize, String> {
         }
     }
     if obj.contains_key("socket_recv_buf") || obj.contains_key("socket_send_buf") {
-        let r = obj
-            .get("socket_recv_buf")
-            .and_then(json_val_as_i64)
-            .unwrap_or_else(|| REQUESTED_RECV_BUF.load(Ordering::Relaxed) as i64);
-        let s = obj
-            .get("socket_send_buf")
-            .and_then(json_val_as_i64)
-            .unwrap_or_else(|| REQUESTED_SEND_BUF.load(Ordering::Relaxed) as i64);
+        let r_opt = obj.get("socket_recv_buf").and_then(json_val_as_i64);
+        let s_opt = obj.get("socket_send_buf").and_then(json_val_as_i64);
+        let r = r_opt.unwrap_or_else(|| REQUESTED_RECV_BUF.load(Ordering::Relaxed) as i64);
+        let s = s_opt.unwrap_or_else(|| REQUESTED_SEND_BUF.load(Ordering::Relaxed) as i64);
         let _ = SetSocketBufferSizes(r as c_int, s as c_int);
-        applied += 1;
+        if r_opt.is_some() {
+            applied += 1;
+        }
+        if s_opt.is_some() {
+            applied += 1;
+        }
     }
     if let Some(v) = obj.get("mtproto_pool_size") {
         if let Some(n) = json_val_as_i64(v) {
@@ -2124,18 +2215,23 @@ pub fn apply_engine_settings_json(json: &str) -> Result<usize, String> {
         }
     }
     if obj.contains_key("cf_proxy_enabled") || obj.contains_key("cf_user_domain") {
-        let en = obj
-            .get("cf_proxy_enabled")
-            .and_then(json_val_as_bool)
-            .unwrap_or_else(|| CFPROXY_ENABLED.load(Ordering::Relaxed));
-        let dom = obj
+        let en_opt = obj.get("cf_proxy_enabled").and_then(json_val_as_bool);
+        let dom_opt = obj
             .get("cf_user_domain")
             .and_then(|x| x.as_str())
-            .map(str::to_string)
+            .map(str::to_string);
+        let en = en_opt.unwrap_or_else(|| CFPROXY_ENABLED.load(Ordering::Relaxed));
+        let dom = dom_opt
+            .clone()
             .unwrap_or_else(|| CFPROXY.read().user_domain.clone());
         if let Ok(cs) = CString::new(dom) {
             unsafe { SetCfProxyConfig(i32::from(en), cs.as_ptr()) };
-            applied += 1;
+            if en_opt.is_some() {
+                applied += 1;
+            }
+            if dom_opt.is_some() {
+                applied += 1;
+            }
         }
     }
     Ok(applied)

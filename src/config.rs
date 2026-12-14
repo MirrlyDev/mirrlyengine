@@ -516,6 +516,8 @@ pub static DEVICE_HEAT_RATE_TENTHS_PER_MIN: AtomicI32 = AtomicI32::new(0);
 pub static DEVICE_IS_CHARGING: AtomicBool = AtomicBool::new(false);
 pub static LAST_HOST_POWER_TELEMETRY_MS: AtomicU64 = AtomicU64::new(0);
 pub static LAST_SYSFS_SAMPLE_MS: AtomicU64 = AtomicU64::new(0);
+#[cfg(any(target_os = "android", target_os = "linux"))]
+static SYSFS_REFRESH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 /// `0 = none`, `1 = host`, `2 = sysfs_fallback`.
 pub static POWER_TELEMETRY_SOURCE: AtomicU8 = AtomicU8::new(0);
 
@@ -860,34 +862,70 @@ fn apply_power_telemetry_sample(
     }
 }
 
-#[cfg(any(target_os = "android", target_os = "linux"))]
-fn read_sysfs_i32(path: &str) -> Option<i32> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| s.trim().parse::<i32>().ok())
+#[cfg_attr(not(any(target_os = "android", target_os = "linux")), allow(dead_code))]
+#[inline]
+fn normalize_sysfs_temp_tenths(raw: i32) -> Option<i32> {
+    let tenths = if raw > 2000 {
+        raw / 100
+    } else if raw > 150 {
+        raw
+    } else {
+        raw * 10
+    };
+    if (100..=1150).contains(&tenths) {
+        Some(tenths)
+    } else {
+        None
+    }
 }
 
-#[cfg(any(target_os = "android", target_os = "linux"))]
-fn sample_sysfs_power_telemetry() -> Option<(i32, i32, i32, bool)> {
-    let status_str = std::fs::read_to_string("/sys/class/power_supply/battery/status")
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
-    let is_charging = status_str == "charging" || status_str == "full";
+/// Normalizes Linux/Android `sysfs` battery & thermal zone readings into
+/// `(thermal_status, temp_tenths_c, discharge_current_ma, is_charging)`.
+/// Prefers direct battery/skin sensors over SoC junction sensors (which carry a conservative -20 C offset).
+#[cfg_attr(not(any(target_os = "android", target_os = "linux")), allow(dead_code))]
+pub(crate) fn normalize_sysfs_sample(
+    battery_temp_raw: Option<i32>,
+    skin_zone_raw_max: Option<i32>,
+    soc_zone_raw_max: Option<i32>,
+    current_now_raw: Option<i32>,
+    voltage_uv_raw: Option<i32>,
+    status_str: &str,
+) -> Option<(i32, i32, i32, bool)> {
+    let status_lc = status_str.trim().to_ascii_lowercase();
+    let is_charging = status_lc == "charging" || status_lc == "full";
 
-    let mut temp_tenths_c = read_sysfs_i32("/sys/class/power_supply/battery/temp").unwrap_or(0);
-    if temp_tenths_c > 1200 {
-        // Some OEM kernels expose millidegrees C in battery/temp.
-        temp_tenths_c /= 100;
-    }
+    let batt_tenths = battery_temp_raw.and_then(normalize_sysfs_temp_tenths);
+    let skin_tenths = skin_zone_raw_max.and_then(normalize_sysfs_temp_tenths);
+    let soc_tenths = soc_zone_raw_max.and_then(normalize_sysfs_temp_tenths);
 
+    let temp_tenths_c = if let Some(bt) = batt_tenths {
+        bt
+    } else if let Some(sk) = skin_tenths {
+        sk
+    } else if let Some(soc) = soc_tenths {
+        // SoC junction runs ~20-25 C warmer than battery skin; discount conservatively so
+        // SoC 55 C doesn't trip a 42 C battery limit prematurely.
+        (soc - 200).max(200)
+    } else {
+        0
+    };
+
+    let is_dual_cell = voltage_uv_raw.is_some_and(|v| v > 6_000_000 || (v > 6_000 && v <= 20_000));
     let current_ma = if is_charging {
         0
-    } else if let Some(raw_ua) = read_sysfs_i32("/sys/class/power_supply/battery/current_now") {
+    } else if let Some(raw_ua) = current_now_raw {
         let abs_val = raw_ua.saturating_abs();
-        let ma = if abs_val > 25_000 { abs_val / 1000 } else { abs_val };
-        if status_str == "discharging" || raw_ua < 0 || abs_val > 50 {
-            ma
+        let ma = if abs_val > 20_000 {
+            abs_val / 1000
+        } else {
+            abs_val
+        };
+        if status_lc == "discharging" || raw_ua < 0 || ma > 50 {
+            if is_dual_cell {
+                ma.saturating_mul(2).min(20_000)
+            } else {
+                ma.min(20_000)
+            }
         } else {
             0
         }
@@ -895,39 +933,15 @@ fn sample_sysfs_power_telemetry() -> Option<(i32, i32, i32, bool)> {
         0
     };
 
-    // Fallback to highest valid CPU/SoC thermal zone if battery temp is unavailable.
-    let mut peak_zone_tenths = 0i32;
-    if let Ok(entries) = std::fs::read_dir("/sys/class/thermal") {
-        for entry in entries.flatten().take(32) {
-            let fname = entry.file_name();
-            let name = fname.to_string_lossy();
-            if !name.starts_with("thermal_zone") {
-                continue;
-            }
-            if let Ok(raw) = std::fs::read_to_string(entry.path().join("temp")) {
-                if let Ok(mv) = raw.trim().parse::<i32>() {
-                    let tenths = if mv > 2000 { mv / 100 } else if mv > 200 { mv / 10 } else { mv * 10 };
-                    if (150..=1100).contains(&tenths) {
-                        peak_zone_tenths = peak_zone_tenths.max(tenths);
-                    }
-                }
-            }
-        }
-    }
-    if temp_tenths_c <= 0 && peak_zone_tenths > 0 {
-        // SoC junction runs ~20-25 C warmer than battery skin; discount conservatively so
-        // SoC 55 C doesn't trip a 42 C battery limit prematurely.
-        temp_tenths_c = (peak_zone_tenths - 200).max(200);
-    }
-
     if temp_tenths_c <= 0 && current_ma <= 0 && !is_charging {
         return None;
     }
-    let thermal_status = if peak_zone_tenths >= 850 || temp_tenths_c >= 430 {
+    let peak_soc_tenths = soc_tenths.unwrap_or(0);
+    let thermal_status = if peak_soc_tenths >= 850 || temp_tenths_c >= 430 {
         4
-    } else if peak_zone_tenths >= 750 || temp_tenths_c >= 420 {
+    } else if peak_soc_tenths >= 750 || temp_tenths_c >= 420 {
         3
-    } else if peak_zone_tenths >= 650 || temp_tenths_c >= 390 {
+    } else if peak_soc_tenths >= 650 || temp_tenths_c >= 390 {
         2
     } else {
         0
@@ -935,31 +949,165 @@ fn sample_sysfs_power_telemetry() -> Option<(i32, i32, i32, bool)> {
     Some((thermal_status, temp_tenths_c, current_ma, is_charging))
 }
 
+#[cfg(any(target_os = "android", target_os = "linux"))]
+struct SysfsThermalSensorPaths {
+    battery_or_skin_zones: Vec<std::path::PathBuf>,
+    soc_junction_zones: Vec<std::path::PathBuf>,
+}
+
+#[cfg(any(target_os = "android", target_os = "linux"))]
+static SYSFS_SENSOR_PATHS: once_cell::sync::OnceCell<SysfsThermalSensorPaths> =
+    once_cell::sync::OnceCell::new();
+
+#[cfg(any(target_os = "android", target_os = "linux"))]
+fn discover_sysfs_thermal_paths() -> &'static SysfsThermalSensorPaths {
+    SYSFS_SENSOR_PATHS.get_or_init(|| {
+        let mut battery_or_skin_zones = Vec::new();
+        let mut soc_junction_zones = Vec::new();
+        if let Ok(entries) = std::fs::read_dir("/sys/class/thermal") {
+            for entry in entries.flatten().take(48) {
+                let fname = entry.file_name();
+                let name = fname.to_string_lossy();
+                if !name.starts_with("thermal_zone") {
+                    continue;
+                }
+                let dir = entry.path();
+                let temp_path = dir.join("temp");
+                if !temp_path.exists() {
+                    continue;
+                }
+                let zone_type = std::fs::read_to_string(dir.join("type"))
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase();
+                if zone_type.contains("battery")
+                    || zone_type.contains("batt")
+                    || zone_type.contains("skin")
+                    || zone_type.contains("xo-therm")
+                    || zone_type.contains("xo_therm")
+                    || zone_type.contains("quiet")
+                    || zone_type.contains("shell")
+                {
+                    battery_or_skin_zones.push(temp_path);
+                } else if zone_type.contains("cpu")
+                    || zone_type.contains("soc")
+                    || zone_type.contains("tsens")
+                    || zone_type.contains("gpu")
+                    || zone_type.contains("ap")
+                    || zone_type.contains("big")
+                    || zone_type.contains("little")
+                    || zone_type.is_empty()
+                {
+                    soc_junction_zones.push(temp_path);
+                }
+            }
+        }
+        SysfsThermalSensorPaths {
+            battery_or_skin_zones,
+            soc_junction_zones,
+        }
+    })
+}
+
+#[cfg(any(target_os = "android", target_os = "linux"))]
+fn read_sysfs_i32(path: &std::path::Path) -> Option<i32> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| s.trim().parse::<i32>().ok())
+}
+
+#[cfg(any(target_os = "android", target_os = "linux"))]
+fn sample_sysfs_power_telemetry() -> Option<(i32, i32, i32, bool)> {
+    use std::path::Path;
+    let status_str = std::fs::read_to_string("/sys/class/power_supply/battery/status")
+        .unwrap_or_default();
+    let battery_temp = read_sysfs_i32(Path::new("/sys/class/power_supply/battery/temp"));
+    let current_now = read_sysfs_i32(Path::new("/sys/class/power_supply/battery/current_now"));
+    let voltage_now = read_sysfs_i32(Path::new("/sys/class/power_supply/battery/voltage_now"));
+
+    let paths = discover_sysfs_thermal_paths();
+    let mut max_skin_tenths: Option<i32> = None;
+    for p in &paths.battery_or_skin_zones {
+        if let Some(raw) = read_sysfs_i32(p) {
+            if let Some(t) = normalize_sysfs_temp_tenths(raw) {
+                max_skin_tenths = Some(max_skin_tenths.map_or(t, |cur| cur.max(t)));
+            }
+        }
+    }
+    let mut max_soc_tenths: Option<i32> = None;
+    for p in &paths.soc_junction_zones {
+        if let Some(raw) = read_sysfs_i32(p) {
+            if let Some(t) = normalize_sysfs_temp_tenths(raw) {
+                max_soc_tenths = Some(max_soc_tenths.map_or(t, |cur| cur.max(t)));
+            }
+        }
+    }
+    normalize_sysfs_sample(
+        battery_temp,
+        max_skin_tenths,
+        max_soc_tenths,
+        current_now,
+        voltage_now,
+        &status_str,
+    )
+}
+
 /// Lazily polls Linux/Android `sysfs` thermal & battery sensors ONLY during active traffic
-/// when the host app is not pushing `SetDevicePowerTelemetry`. Zero wakeups during sleep.
+/// when the host app is not pushing `SetDevicePowerTelemetry`. Offloads I/O via `spawn_blocking`
+/// when invoked from a Tokio worker thread, and produces zero wakeups during sleep.
 pub fn maybe_refresh_autonomous_sysfs_telemetry() {
     if !is_screen_on() {
         return;
     }
-    let now = now_unix_ms_config();
-    let last_host = LAST_HOST_POWER_TELEMETRY_MS.load(Ordering::Acquire);
-    if last_host > 0 && now.saturating_sub(last_host) < 30_000 {
-        return;
-    }
-    let prev_sysfs = LAST_SYSFS_SAMPLE_MS.load(Ordering::Relaxed);
-    if now.saturating_sub(prev_sysfs) < 5_000 {
-        return;
-    }
-    if LAST_SYSFS_SAMPLE_MS
-        .compare_exchange(prev_sysfs, now, Ordering::AcqRel, Ordering::Relaxed)
-        .is_err()
-    {
-        return;
-    }
     #[cfg(any(target_os = "android", target_os = "linux"))]
-    if let Some((th, temp_tenths, curr_ma, is_charging)) = sample_sysfs_power_telemetry() {
-        POWER_TELEMETRY_SOURCE.store(POWER_SOURCE_SYSFS, Ordering::Release);
-        apply_power_telemetry_sample(th, temp_tenths, curr_ma, 0, is_charging);
+    {
+        let now = now_unix_ms_config();
+        let last_host = LAST_HOST_POWER_TELEMETRY_MS.load(Ordering::Acquire);
+        if last_host > 0 && now.saturating_sub(last_host) < 30_000 {
+            return;
+        }
+        let prev_sysfs = LAST_SYSFS_SAMPLE_MS.load(Ordering::Relaxed);
+        if now.saturating_sub(prev_sysfs) < 5_000 {
+            return;
+        }
+        if LAST_SYSFS_SAMPLE_MS
+            .compare_exchange(prev_sysfs, now, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        if SYSFS_REFRESH_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let finish_sample = || {
+            if let Some((th, temp_tenths, curr_ma, is_charging)) = sample_sysfs_power_telemetry() {
+                POWER_TELEMETRY_SOURCE.store(POWER_SOURCE_SYSFS, Ordering::Release);
+                apply_power_telemetry_sample(th, temp_tenths, curr_ma, 0, is_charging);
+            }
+            SYSFS_REFRESH_IN_FLIGHT.store(false, Ordering::Release);
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || {
+                struct ResetInFlight;
+                impl Drop for ResetInFlight {
+                    fn drop(&mut self) {
+                        SYSFS_REFRESH_IN_FLIGHT.store(false, Ordering::Release);
+                    }
+                }
+                let _guard = ResetInFlight;
+                if let Some((th, temp_tenths, curr_ma, is_charging)) =
+                    sample_sysfs_power_telemetry()
+                {
+                    POWER_TELEMETRY_SOURCE.store(POWER_SOURCE_SYSFS, Ordering::Release);
+                    apply_power_telemetry_sample(th, temp_tenths, curr_ma, 0, is_charging);
+                }
+            });
+        } else {
+            finish_sample();
+        }
     }
 }
 
@@ -2497,6 +2645,68 @@ mod runtime_thermal_qos_tests {
             eval.evaluate_sample_at(20_000, 0, 450, 0, 0, true),
             (2, QOS_REASON_THERMAL_CRITICAL)
         );
+    }
+
+    #[test]
+    fn sysfs_normalization_prefers_skin_and_discounts_soc() {
+        // Direct battery temp takes precedence over hot SoC junction, uA negative converted to +mA
+        let s1 = normalize_sysfs_sample(
+            Some(380),
+            Some(400),
+            Some(660),
+            Some(-1_150_000),
+            Some(3_900_000),
+            "Discharging",
+        )
+        .expect("valid sample");
+        assert_eq!(s1, (2, 380, 1150, false));
+
+        // Missing battery/temp uses skin thermal zone directly without -20 C discount
+        let s2 = normalize_sysfs_sample(
+            None,
+            Some(41_000), // millidegrees C -> 410 tenths (>= 39.0C -> thermal_status=2)
+            Some(60_000),
+            Some(500_000),
+            Some(3_850_000),
+            "Discharging",
+        )
+        .expect("skin sample");
+        assert_eq!(s2, (2, 410, 500, false));
+
+        // Only SoC junction available: apply -20 C discount conservatively
+        let s3 = normalize_sysfs_sample(
+            None,
+            None,
+            Some(58_000), // 58.0 C SoC -> 38.0 C equivalent
+            None,
+            None,
+            "Discharging",
+        )
+        .expect("soc fallback");
+        assert_eq!(s3, (0, 380, 0, false));
+
+        // Dual-cell 2S pack (> 6V) scales discharge mA to single-cell power equivalent, charging zeroes drain
+        let s4 = normalize_sysfs_sample(
+            Some(360),
+            None,
+            None,
+            Some(550_000),
+            Some(8_300_000),
+            "Discharging",
+        )
+        .expect("2S discharging");
+        assert_eq!(s4, (0, 360, 1100, false));
+
+        let s5 = normalize_sysfs_sample(
+            Some(370),
+            None,
+            None,
+            Some(1_800_000),
+            Some(8_300_000),
+            "Charging",
+        )
+        .expect("charging");
+        assert_eq!(s5, (0, 370, 0, true));
     }
 }
 

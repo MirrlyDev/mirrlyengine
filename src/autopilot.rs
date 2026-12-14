@@ -3,7 +3,7 @@ use crate::config::{CFPROXY, CFPROXY_ENABLED};
 use once_cell::sync::Lazy;
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
@@ -48,10 +48,12 @@ pub fn is_auto_pilot_enabled() -> bool {
 
 #[inline]
 pub fn set_auto_pilot_mode(mode: i32) {
+    let prev = get_auto_pilot_mode();
     let clamped = mode.clamp(AUTOPILOT_MODE_OFF, AUTOPILOT_MODE_EMERGENCY_RESCUE);
     AUTO_PILOT_MODE.store(clamped, Ordering::Release);
     AUTO_PILOT_ENABLED.store(clamped == AUTOPILOT_MODE_FULL_AUTO, Ordering::Release);
     if clamped == AUTOPILOT_MODE_OFF {
+        PLANE_HEALTH.lock().recalibration_in_flight = false;
         let mut guard = ACTIVE_RUN.lock();
         guard.cancel.cancel();
         if guard.status.state == "running" {
@@ -64,11 +66,27 @@ pub fn set_auto_pilot_mode(mode: i32) {
         guard.status.emergency_rescue_reason.clear();
         guard.status.emergency_rescue_actions.clear();
         guard.status.emergency_rescue_at_ms = 0;
+        guard.status.emergency_rescue_recovered = false;
     } else {
-        let mut guard = ACTIVE_RUN.lock();
-        guard.status.enabled = clamped == AUTOPILOT_MODE_FULL_AUTO;
-        guard.status.mode = clamped;
-        guard.status.mode_name = auto_pilot_mode_name(clamped).to_string();
+        {
+            let mut guard = ACTIVE_RUN.lock();
+            guard.status.enabled = clamped == AUTOPILOT_MODE_FULL_AUTO;
+            guard.status.mode = clamped;
+            guard.status.mode_name = auto_pilot_mode_name(clamped).to_string();
+        }
+        if prev != AUTOPILOT_MODE_FULL_AUTO
+            && clamped == AUTOPILOT_MODE_FULL_AUTO
+            && crate::is_any_proxy_running()
+        {
+            if let Some(handle) = Handle::try_current().ok().or_else(crate::try_runtime_handle) {
+                let local_mode = if crate::SOCKS5_RUNNING.load(Ordering::Acquire) {
+                    "socks5"
+                } else {
+                    "mtproto"
+                };
+                maybe_auto_bootstrap_calibration(&handle, local_mode);
+            }
+        }
     }
 }
 
@@ -93,6 +111,8 @@ pub struct PlaneHealthSnapshot {
     pub media_alive_count: usize,
     pub media_consecutive_fails: u32,
     pub escalation_round: u8,
+    pub runtime_escalation_attempts: u8,
+    pub pipeline_escalation_round: u8,
     pub last_escalation_ms: u64,
 }
 
@@ -280,6 +300,7 @@ pub struct AutoCalibrationStatus {
     pub emergency_rescue_reason: String,
     pub emergency_rescue_actions: Vec<String>,
     pub emergency_rescue_at_ms: u64,
+    pub emergency_rescue_recovered: bool,
     pub applied_profile: Option<CalibratedProfile>,
     pub error: String,
 }
@@ -305,6 +326,7 @@ impl Default for AutoCalibrationStatus {
             emergency_rescue_reason: String::new(),
             emergency_rescue_actions: Vec::new(),
             emergency_rescue_at_ms: 0,
+            emergency_rescue_recovered: false,
             applied_profile: None,
             error: String::new(),
         }
@@ -486,6 +508,9 @@ pub fn apply_calibrated_profile(profile: &CalibratedProfile) {
     );
     crate::config::set_zombie_pool_max_age_secs(profile.zombie_pool_max_age_secs);
     crate::config::set_flowseal_per_dc_enabled(profile.flowseal_per_dc_enabled);
+    if !profile.flowseal_dc_domains.is_empty() {
+        crate::config::clear_flowseal_dc_domains();
+    }
     for pin in &profile.flowseal_dc_domains {
         crate::config::set_flowseal_dc_domain(pin.dc_id, Some(pin.is_media), &pin.domain);
     }
@@ -501,9 +526,14 @@ pub fn apply_calibrated_profile(profile: &CalibratedProfile) {
     net_prof.happy_eyeballs_delay_ms = profile.happy_eyeballs_delay_ms;
     net_prof.websocket_keep_alive_seconds = profile.websocket_keep_alive_seconds.clamp(15, 120);
     if profile.cellular_profile {
-        net_prof.cellular = true;
-        net_prof.metered = true;
-        net_prof.transport = "CELLULAR".to_string();
+        if crate::config::MOBILE_NETWORK.load(Ordering::Relaxed) {
+            net_prof.cellular = true;
+            net_prof.metered = true;
+            net_prof.transport = "CELLULAR".to_string();
+        } else {
+            // Preserve genuine Wi-Fi / Ethernet transport on host while applying congestion shaping.
+            net_prof.congested = true;
+        }
     }
     crate::network_profile::apply_profile(net_prof);
 }
@@ -802,7 +832,11 @@ fn finish_run_status(
     profile: Option<CalibratedProfile>,
     error: &str,
 ) {
-    let plane_snap = PLANE_HEALTH.lock().snapshot.clone();
+    let plane_snap = {
+        let mut ph = PLANE_HEALTH.lock();
+        ph.recalibration_in_flight = false;
+        ph.snapshot.clone()
+    };
     let mut guard = ACTIVE_RUN.lock();
     if guard.run_id != run_id {
         return;
@@ -849,6 +883,8 @@ pub struct LiveAutopilotTelemetry {
     pub tspu_16kb_detected: bool,
     pub emergency_rescue_applied: bool,
     pub emergency_rescue_reason: String,
+    pub emergency_rescue_actions: Vec<String>,
+    pub emergency_rescue_recovered: bool,
     pub plane_health: PlaneHealthSnapshot,
 }
 
@@ -885,11 +921,14 @@ pub fn get_live_autopilot_telemetry() -> LiveAutopilotTelemetry {
         tspu_16kb_detected,
         emergency_rescue_applied: guard.status.emergency_rescue_applied,
         emergency_rescue_reason: guard.status.emergency_rescue_reason.clone(),
+        emergency_rescue_actions: guard.status.emergency_rescue_actions.clone(),
+        emergency_rescue_recovered: guard.status.emergency_rescue_recovered,
         plane_health,
     }
 }
 
 pub fn cancel_auto_calibration() {
+    PLANE_HEALTH.lock().recalibration_in_flight = false;
     let mut guard = ACTIVE_RUN.lock();
     guard.cancel.cancel();
     if guard.status.state == "running" {
@@ -928,6 +967,13 @@ pub fn on_network_generation_changed(new_generation: u64) {
             ph.generation = new_generation;
             ph.chats_seen_success = false;
             ph.media_seen_success = false;
+            ph.last_chat_success_ms = 0;
+            ph.last_media_success_ms = 0;
+            ph.emergency_rescue_stage_chat = 0;
+            ph.emergency_rescue_stage_media = 0;
+            ph.last_emergency_rescue_ms = 0;
+            ph.chats_alive_dcs.clear();
+            ph.media_alive_dcs.clear();
             ph.recalibration_in_flight = false;
             ph.snapshot.chats_ok = false;
             ph.snapshot.chats_alive_count = 0;
@@ -936,6 +982,8 @@ pub fn on_network_generation_changed(new_generation: u64) {
             ph.snapshot.media_alive_count = 0;
             ph.snapshot.media_consecutive_fails = 0;
             ph.snapshot.escalation_round = 0;
+            ph.snapshot.runtime_escalation_attempts = 0;
+            ph.snapshot.pipeline_escalation_round = 0;
             ph.snapshot.last_escalation_ms = 0;
         }
     }
@@ -944,6 +992,7 @@ pub fn on_network_generation_changed(new_generation: u64) {
     guard.status.emergency_rescue_reason.clear();
     guard.status.emergency_rescue_actions.clear();
     guard.status.emergency_rescue_at_ms = 0;
+    guard.status.emergency_rescue_recovered = false;
     if guard.status.state == "running" && guard.status.generation != new_generation {
         guard.cancel.cancel();
         guard.status.state = "canceled".to_string();
@@ -976,8 +1025,16 @@ static STALL_16KB_TRACKER: Lazy<Mutex<NatDropState>> = Lazy::new(|| {
 
 struct PlaneHealthState {
     generation: u64,
+    last_online_fingerprint: String,
     chats_seen_success: bool,
     media_seen_success: bool,
+    last_chat_success_ms: u64,
+    last_media_success_ms: u64,
+    emergency_rescue_stage_chat: u8,
+    emergency_rescue_stage_media: u8,
+    last_emergency_rescue_ms: u64,
+    chats_alive_dcs: HashSet<i32>,
+    media_alive_dcs: HashSet<i32>,
     recalibration_in_flight: bool,
     snapshot: PlaneHealthSnapshot,
 }
@@ -985,8 +1042,16 @@ struct PlaneHealthState {
 static PLANE_HEALTH: Lazy<Mutex<PlaneHealthState>> = Lazy::new(|| {
     Mutex::new(PlaneHealthState {
         generation: 1,
+        last_online_fingerprint: String::new(),
         chats_seen_success: false,
         media_seen_success: false,
+        last_chat_success_ms: 0,
+        last_media_success_ms: 0,
+        emergency_rescue_stage_chat: 0,
+        emergency_rescue_stage_media: 0,
+        last_emergency_rescue_ms: 0,
+        chats_alive_dcs: HashSet::new(),
+        media_alive_dcs: HashSet::new(),
         recalibration_in_flight: false,
         snapshot: PlaneHealthSnapshot {
             network_online: !crate::network_profile::is_network_offline(),
@@ -998,6 +1063,8 @@ static PLANE_HEALTH: Lazy<Mutex<PlaneHealthState>> = Lazy::new(|| {
             media_alive_count: 0,
             media_consecutive_fails: 0,
             escalation_round: 0,
+            runtime_escalation_attempts: 0,
+            pipeline_escalation_round: 0,
             last_escalation_ms: 0,
         },
     })
@@ -1010,6 +1077,7 @@ fn record_emergency_rescue(reason: &str, actions: Vec<String>) {
     guard.status.emergency_rescue_reason = reason.to_string();
     guard.status.emergency_rescue_actions = actions.clone();
     guard.status.emergency_rescue_at_ms = now;
+    guard.status.emergency_rescue_recovered = false;
     if let Some(ref mut ap) = guard.status.applied_profile {
         ap.decisions.push(AutoPilotDecision {
             code: reason.to_string(),
@@ -1022,12 +1090,24 @@ fn record_emergency_rescue(reason: &str, actions: Vec<String>) {
 }
 
 /// Probes OS kernel routing table via non-blocking UDP `connect()` without sending
-/// any packet over the wire (`0` network traffic, ~15 us).
+/// any packet over the wire (`0` network traffic, ~15 us). Protected via `protect_socket_fd`
+/// inside VpnService processes so `tun0` routes never mask the underlying physical network.
 pub fn probe_os_route_fingerprint() -> (bool, String) {
     let mut v4_str = String::new();
     if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
         let _ = sock.set_nonblocking(true);
-        if sock.connect("1.1.1.1:443").is_ok() {
+        let protected = {
+            #[cfg(unix)]
+            {
+                use std::os::fd::AsRawFd;
+                crate::protect_socket_fd(sock.as_raw_fd())
+            }
+            #[cfg(not(unix))]
+            {
+                true
+            }
+        };
+        if protected && sock.connect("1.1.1.1:443").is_ok() {
             if let Ok(local) = sock.local_addr() {
                 if !local.ip().is_unspecified() {
                     v4_str = local.ip().to_string();
@@ -1038,7 +1118,18 @@ pub fn probe_os_route_fingerprint() -> (bool, String) {
     let mut v6_str = String::new();
     if let Ok(sock) = UdpSocket::bind("[::]:0") {
         let _ = sock.set_nonblocking(true);
-        if sock.connect("[2606:4700:4700::1111]:443").is_ok() {
+        let protected = {
+            #[cfg(unix)]
+            {
+                use std::os::fd::AsRawFd;
+                crate::protect_socket_fd(sock.as_raw_fd())
+            }
+            #[cfg(not(unix))]
+            {
+                true
+            }
+        };
+        if protected && sock.connect("[2606:4700:4700::1111]:443").is_ok() {
             if let Ok(local) = sock.local_addr() {
                 if !local.ip().is_unspecified() {
                     v6_str = local.ip().to_string();
@@ -1051,6 +1142,89 @@ pub fn probe_os_route_fingerprint() -> (bool, String) {
     } else {
         (true, format!("v4:{v4_str}|v6:{v6_str}"))
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RouteTransitionAction {
+    None,
+    InitialRecorded,
+    WentOffline,
+    RecoveredSameRoute,
+    Handover { prev_fp: String, after_offline: bool },
+}
+
+fn reset_plane_health_for_handover(ph: &mut PlaneHealthState) {
+    ph.chats_seen_success = false;
+    ph.media_seen_success = false;
+    ph.last_chat_success_ms = 0;
+    ph.last_media_success_ms = 0;
+    ph.emergency_rescue_stage_chat = 0;
+    ph.emergency_rescue_stage_media = 0;
+    ph.last_emergency_rescue_ms = 0;
+    ph.chats_alive_dcs.clear();
+    ph.media_alive_dcs.clear();
+    ph.recalibration_in_flight = false;
+    ph.snapshot.chats_ok = false;
+    ph.snapshot.chats_alive_count = 0;
+    ph.snapshot.chats_consecutive_fails = 0;
+    ph.snapshot.media_ok = false;
+    ph.snapshot.media_alive_count = 0;
+    ph.snapshot.media_consecutive_fails = 0;
+    ph.snapshot.escalation_round = 0;
+    ph.snapshot.runtime_escalation_attempts = 0;
+    ph.snapshot.pipeline_escalation_round = 0;
+    ph.snapshot.last_escalation_ms = 0;
+}
+
+fn evaluate_route_transition(
+    ph: &mut PlaneHealthState,
+    online: bool,
+    fp: &str,
+) -> RouteTransitionAction {
+    if !online {
+        let was_online = ph.snapshot.network_online;
+        ph.snapshot.network_online = false;
+        ph.snapshot.route_fingerprint = "offline".to_string();
+        return if was_online {
+            RouteTransitionAction::WentOffline
+        } else {
+            RouteTransitionAction::None
+        };
+    }
+
+    let was_offline = !ph.snapshot.network_online || ph.snapshot.route_fingerprint == "offline";
+    ph.snapshot.network_online = true;
+    ph.snapshot.route_fingerprint = fp.to_string();
+
+    if ph.last_online_fingerprint.is_empty() {
+        ph.last_online_fingerprint = fp.to_string();
+        return RouteTransitionAction::InitialRecorded;
+    }
+
+    if was_offline {
+        ph.snapshot.chats_consecutive_fails = 0;
+        ph.snapshot.media_consecutive_fails = 0;
+        if ph.last_online_fingerprint != fp {
+            let prev = std::mem::replace(&mut ph.last_online_fingerprint, fp.to_string());
+            reset_plane_health_for_handover(ph);
+            return RouteTransitionAction::Handover {
+                prev_fp: prev,
+                after_offline: true,
+            };
+        }
+        return RouteTransitionAction::RecoveredSameRoute;
+    }
+
+    if ph.last_online_fingerprint != fp {
+        let prev = std::mem::replace(&mut ph.last_online_fingerprint, fp.to_string());
+        reset_plane_health_for_handover(ph);
+        return RouteTransitionAction::Handover {
+            prev_fp: prev,
+            after_offline: false,
+        };
+    }
+
+    RouteTransitionAction::None
 }
 
 /// Lazy, zero-wakeup native network-change detector. Never runs on a sleep timer;
@@ -1072,100 +1246,113 @@ pub fn maybe_detect_native_network_change(local_mode: &str) {
     }
 
     let (online, fp) = probe_os_route_fingerprint();
-    let prev_fp = {
+    let action = {
         let mut ph = PLANE_HEALTH.lock();
-        let was_online = ph.snapshot.network_online;
-        let old = ph.snapshot.route_fingerprint.clone();
-        if !online {
-            ph.snapshot.network_online = false;
-            ph.snapshot.route_fingerprint = "offline".to_string();
-            if was_online {
-                drop(ph);
-                crate::linfo!("[AutoPilot] Native route detector: OS offline, suspending idle sockets");
-                crate::SuspendNetworkSockets();
-            }
-            return;
-        }
-        ph.snapshot.network_online = true;
-        if old.is_empty() || old == "offline" {
-            ph.snapshot.route_fingerprint = fp.clone();
-            return;
-        }
-        if old == fp {
-            return;
-        }
-        ph.snapshot.route_fingerprint = fp.clone();
-        ph.snapshot.chats_consecutive_fails = 0;
-        ph.snapshot.media_consecutive_fails = 0;
-        ph.snapshot.escalation_round = 0;
-        ph.chats_seen_success = false;
-        ph.media_seen_success = false;
-        old
+        evaluate_route_transition(&mut ph, online, &fp)
     };
 
-    // Respect explicit host network generation handovers within the last 3s.
-    if now.saturating_sub(LAST_HOST_GEN_CHANGE_MS.load(Ordering::Acquire)) < 3_000 {
-        return;
-    }
-
-    crate::linfo!(
-        "[AutoPilot] Native route change detected ({} -> {}); rotating generation & flushing sockets",
-        prev_fp,
-        fp
-    );
-    NATIVE_DETECTOR_GEN_BUMP.store(true, Ordering::Release);
-    let next_gen = crate::network_profile::current_generation().saturating_add(1);
-    crate::network_profile::update_generation(next_gen);
-    crate::reset_network_sockets_for_reason("native_route_fingerprint_changed");
-
-    if get_auto_pilot_mode() == AUTOPILOT_MODE_FULL_AUTO {
-        if let Ok(handle) = Handle::try_current() {
-            let route_key = format!("route:{fp}");
-            let _ = start_auto_calibration(
-                &handle,
-                &route_key,
-                local_mode,
-                false,
-                DEFAULT_CALIBRATION_TIMEOUT_MS,
+    match action {
+        RouteTransitionAction::None | RouteTransitionAction::InitialRecorded => {}
+        RouteTransitionAction::WentOffline => {
+            crate::linfo!("[AutoPilot] Native route detector: OS offline, suspending idle sockets");
+            crate::SuspendNetworkSockets();
+        }
+        RouteTransitionAction::RecoveredSameRoute => {
+            crate::linfo!(
+                "[AutoPilot] Native route recovered on same interface ({}); clearing backoff & warming pool",
+                fp
             );
+            crate::cfproxy::reset_global_uplink_backoff();
+            crate::cfproxy::clear_all_recovery_cooldowns();
+            if crate::config::is_screen_on() {
+                crate::WarmupWsPool();
+            }
+        }
+        RouteTransitionAction::Handover { prev_fp, after_offline } => {
+            if after_offline {
+                crate::cfproxy::reset_global_uplink_backoff();
+                crate::cfproxy::clear_all_recovery_cooldowns();
+            }
+            // Respect explicit host network generation handovers within the last 3s.
+            if now.saturating_sub(LAST_HOST_GEN_CHANGE_MS.load(Ordering::Acquire)) < 3_000 {
+                return;
+            }
+            crate::linfo!(
+                "[AutoPilot] Native route change detected ({} -> {}, after_offline={}); rotating generation & flushing sockets",
+                prev_fp,
+                fp,
+                after_offline
+            );
+            NATIVE_DETECTOR_GEN_BUMP.store(true, Ordering::Release);
+            let next_gen = crate::network_profile::current_generation().saturating_add(1);
+            crate::network_profile::update_generation(next_gen);
+            crate::reset_network_sockets_for_reason(if after_offline {
+                "native_route_changed_after_offline"
+            } else {
+                "native_route_fingerprint_changed"
+            });
+
+            if get_auto_pilot_mode() == AUTOPILOT_MODE_FULL_AUTO {
+                if let Some(handle) = Handle::try_current().ok().or_else(crate::try_runtime_handle) {
+                    let route_key = format!("route:{fp}");
+                    let _ = start_auto_calibration(
+                        &handle,
+                        &route_key,
+                        local_mode,
+                        false,
+                        DEFAULT_CALIBRATION_TIMEOUT_MS,
+                    );
+                }
+            }
         }
     }
 }
 
 /// Updates 3-plane connectivity health (`Chat` vs `Media`) on every flow outcome.
 /// - `OFF`: passive telemetry only, zero mutations.
-/// - `EMERGENCY_RESCUE`: triggers minimal targeted rescue only on hard Chat/Media outage while online.
-/// - `FULL_AUTO`: triggers bounded multi-round re-escalation (max 3 rounds, anti-429 cooldown) when degraded.
+/// - `EMERGENCY_RESCUE`: triggers minimal targeted rescue (Stage 1 & Stage 2) on hard Chat/Media outage while online.
+/// - `FULL_AUTO`: triggers bounded multi-round re-escalation (max 3 attempts per network generation, anti-429 cooldown).
 pub fn record_plane_outcome(dc_id: i32, is_media: bool, success: bool, bytes: u64) {
     crate::config::maybe_refresh_autonomous_sysfs_telemetry();
+    record_plane_outcome_at(dc_id, is_media, success, bytes, now_epoch_ms());
+}
 
+pub(crate) fn record_plane_outcome_at(
+    dc_id: i32,
+    is_media: bool,
+    success: bool,
+    bytes: u64,
+    now: u64,
+) {
     let gen_now = crate::generation_guard::current_network();
     let mode = get_auto_pilot_mode();
-    let now = now_epoch_ms();
 
-    let mut trigger_chat_rescue = false;
-    let mut trigger_media_rescue = false;
+    let mut trigger_chat_rescue: Option<u8> = None;
+    let mut trigger_media_rescue: Option<u8> = None;
     let mut trigger_full_auto_escalation: Option<(u8, String)> = None;
+    let mut mark_rescue_recovered = false;
 
     {
         let mut ph = PLANE_HEALTH.lock();
         if ph.generation != gen_now {
             ph.generation = gen_now;
-            ph.chats_seen_success = false;
-            ph.media_seen_success = false;
-            ph.recalibration_in_flight = false;
-            ph.snapshot.chats_consecutive_fails = 0;
-            ph.snapshot.media_consecutive_fails = 0;
-            ph.snapshot.escalation_round = 0;
+            reset_plane_health_for_handover(&mut ph);
         }
         if success && bytes > 0 {
             ph.snapshot.network_online = true;
+            mark_rescue_recovered = true;
             if is_media {
                 ph.media_seen_success = true;
+                ph.last_media_success_ms = now;
+                ph.media_alive_dcs.insert(dc_id);
+                ph.snapshot.media_alive_count = ph.media_alive_dcs.len();
                 ph.snapshot.media_ok = true;
                 ph.snapshot.media_consecutive_fails = 0;
             } else {
                 ph.chats_seen_success = true;
+                ph.last_chat_success_ms = now;
+                ph.chats_alive_dcs.insert(dc_id);
+                ph.snapshot.chats_alive_count = ph.chats_alive_dcs.len();
                 ph.snapshot.chats_ok = true;
                 ph.snapshot.chats_consecutive_fails = 0;
             }
@@ -1175,125 +1362,228 @@ pub fn record_plane_outcome(dc_id: i32, is_media: bool, success: bool, bytes: u6
                     ph.snapshot.media_consecutive_fails.saturating_add(1);
                 if ph.snapshot.media_consecutive_fails >= 3 {
                     ph.snapshot.media_ok = false;
+                    ph.media_alive_dcs.remove(&dc_id);
+                    ph.snapshot.media_alive_count = ph.media_alive_dcs.len();
                 }
             } else {
                 ph.snapshot.chats_consecutive_fails =
                     ph.snapshot.chats_consecutive_fails.saturating_add(1);
                 if ph.snapshot.chats_consecutive_fails >= 3 {
                     ph.snapshot.chats_ok = false;
+                    ph.chats_alive_dcs.remove(&dc_id);
+                    ph.snapshot.chats_alive_count = ph.chats_alive_dcs.len();
                 }
             }
 
             if ph.snapshot.network_online {
                 if mode == AUTOPILOT_MODE_EMERGENCY_RESCUE {
-                    if !is_media
-                        && ph.snapshot.chats_consecutive_fails >= 3
-                        && !ph.chats_seen_success
-                    {
-                        ph.snapshot.chats_consecutive_fails = 0;
-                        trigger_chat_rescue = true;
-                    } else if is_media
-                        && ph.snapshot.media_consecutive_fails >= 3
-                        && !ph.media_seen_success
-                    {
-                        ph.snapshot.media_consecutive_fails = 0;
-                        trigger_media_rescue = true;
+                    let (fails, seen_success, last_success_ms, stage) = if is_media {
+                        (
+                            ph.snapshot.media_consecutive_fails,
+                            ph.media_seen_success,
+                            ph.last_media_success_ms,
+                            ph.emergency_rescue_stage_media,
+                        )
+                    } else {
+                        (
+                            ph.snapshot.chats_consecutive_fails,
+                            ph.chats_seen_success,
+                            ph.last_chat_success_ms,
+                            ph.emergency_rescue_stage_chat,
+                        )
+                    };
+                    let stage1_ready = stage == 0
+                        && ((!seen_success && fails >= 3)
+                            || (seen_success
+                                && fails >= 5
+                                && now.saturating_sub(last_success_ms) >= 15_000));
+                    let stage2_ready = stage == 1
+                        && fails >= 3
+                        && now.saturating_sub(ph.last_emergency_rescue_ms) >= 20_000;
+
+                    if stage1_ready || stage2_ready {
+                        let next_stage = if stage1_ready { 1 } else { 2 };
+                        ph.last_emergency_rescue_ms = now;
+                        if is_media {
+                            ph.snapshot.media_consecutive_fails = 0;
+                            ph.emergency_rescue_stage_media = next_stage;
+                            trigger_media_rescue = Some(next_stage);
+                        } else {
+                            ph.snapshot.chats_consecutive_fails = 0;
+                            ph.emergency_rescue_stage_chat = next_stage;
+                            trigger_chat_rescue = Some(next_stage);
+                        }
                     }
                 } else if mode == AUTOPILOT_MODE_FULL_AUTO
                     && !ph.recalibration_in_flight
-                    && ph.snapshot.escalation_round < 3
+                    && ph.snapshot.runtime_escalation_attempts < 3
                 {
-                    let hard_fail = if is_media {
-                        ph.snapshot.media_consecutive_fails >= 3
+                    let (fails, seen_success, last_success_ms) = if is_media {
+                        (
+                            ph.snapshot.media_consecutive_fails,
+                            ph.media_seen_success,
+                            ph.last_media_success_ms,
+                        )
                     } else {
-                        ph.snapshot.chats_consecutive_fails >= 3
+                        (
+                            ph.snapshot.chats_consecutive_fails,
+                            ph.chats_seen_success,
+                            ph.last_chat_success_ms,
+                        )
                     };
-                    let cooldown_ms = match ph.snapshot.escalation_round {
+                    let hard_fail = (!seen_success && fails >= 3)
+                        || (seen_success
+                            && fails >= 5
+                            && now.saturating_sub(last_success_ms) >= 15_000);
+                    let cooldown_ms = match ph.snapshot.runtime_escalation_attempts {
                         0 => 15_000,
                         1 => 45_000,
                         _ => 120_000,
                     };
-                    if hard_fail && now.saturating_sub(ph.snapshot.last_escalation_ms) >= cooldown_ms
-                    {
-                        let next_round = ph.snapshot.escalation_round.saturating_add(1);
-                        ph.snapshot.escalation_round = next_round;
+                    let cooldown_ok = ph.snapshot.last_escalation_ms == 0
+                        || now.saturating_sub(ph.snapshot.last_escalation_ms) >= cooldown_ms;
+                    if hard_fail && cooldown_ok {
+                        let next_attempt = ph.snapshot.runtime_escalation_attempts.saturating_add(1);
+                        ph.snapshot.runtime_escalation_attempts = next_attempt;
+                        ph.snapshot.escalation_round =
+                            next_attempt.max(ph.snapshot.pipeline_escalation_round);
                         ph.snapshot.last_escalation_ms = now;
+                        ph.snapshot.chats_consecutive_fails = 0;
+                        ph.snapshot.media_consecutive_fails = 0;
                         ph.recalibration_in_flight = true;
-                        let key = if ph.snapshot.route_fingerprint.is_empty() {
+                        let key = if ph.snapshot.route_fingerprint.is_empty()
+                            || ph.snapshot.route_fingerprint == "offline"
+                        {
                             "default".to_string()
                         } else {
                             format!("route:{}", ph.snapshot.route_fingerprint)
                         };
-                        trigger_full_auto_escalation = Some((next_round, key));
+                        trigger_full_auto_escalation = Some((next_attempt, key));
                     }
                 }
             }
         }
     }
 
-    if trigger_chat_rescue {
-        crate::lwarn!(
-            "[AutoPilot][EmergencyRescue] Hard chat outage detected on DC{}; applying minimal TLS split + HTTP80 rescue",
-            dc_id
-        );
-        crate::ws::set_tls_client_hello_split_enabled(true);
-        crate::config::set_tls_split_all_domains_enabled(true);
-        crate::config::set_ws_http_fallback_enabled(true);
-        crate::balancer::BALANCER.write().reset_ranking();
-        record_emergency_rescue(
-            "chat_outage_rescue",
-            vec![
-                "tls_client_hello_split=true".to_string(),
+    if mark_rescue_recovered {
+        let mut guard = ACTIVE_RUN.lock();
+        if guard.status.emergency_rescue_applied && !guard.status.emergency_rescue_recovered {
+            guard.status.emergency_rescue_recovered = true;
+        }
+    }
+
+    if let Some(stage) = trigger_chat_rescue {
+        if stage == 1 {
+            crate::lwarn!(
+                "[AutoPilot][EmergencyRescue] Hard chat outage detected on DC{}; applying minimal TLS split + HTTP80 rescue",
+                dc_id
+            );
+            crate::ws::set_tls_client_hello_split_enabled(true);
+            crate::config::set_tls_split_all_domains_enabled(true);
+            crate::config::set_ws_http_fallback_enabled(true);
+            crate::balancer::BALANCER.write().reset_ranking();
+            record_emergency_rescue(
+                "chat_outage_rescue",
+                vec![
+                    "tls_client_hello_split=true".to_string(),
+                    "tls_split_all_domains=true".to_string(),
+                    "ws_http_fallback=true".to_string(),
+                ],
+            );
+        } else {
+            crate::lwarn!(
+                "[AutoPilot][EmergencyRescue] Persistent chat outage on DC{}; escalating to Stage 2 multisplit/fragment/padding rescue",
+                dc_id
+            );
+            crate::config::set_tls_split_mode_str("multisplit");
+            crate::config::set_tls_split_delay_ms(12);
+            crate::config::set_tls_record_fragment_enabled(true);
+            crate::ws::set_tls_record_padding_enabled(true);
+            crate::config::SOCKS5_OPTIMISTIC_RESPONSE.store(false, Ordering::Relaxed);
+            crate::balancer::BALANCER.write().reset_ranking();
+            record_emergency_rescue(
+                "chat_outage_rescue_stage2",
+                vec![
+                    "tls_split_mode=multisplit".to_string(),
+                    "tls_split_delay_ms=12".to_string(),
+                    "tls_record_fragment=true".to_string(),
+                    "tls_record_padding=true".to_string(),
+                    "socks5_optimistic=false".to_string(),
+                ],
+            );
+        }
+    }
+
+    if let Some(stage) = trigger_media_rescue {
+        if stage == 1 {
+            crate::lwarn!(
+                "[AutoPilot][EmergencyRescue] Hard media outage detected on DC{}; enabling stripe/safe-handshake/HTTP80 rescue",
+                dc_id
+            );
+            crate::config::set_media_cdn_stripe_enabled(true);
+            crate::config::set_socks5_safe_media_handshake_enabled(true);
+            crate::config::set_tls_split_all_domains_enabled(true);
+            crate::config::set_ws_http_fallback_enabled(true);
+            let mut actions = vec![
+                "media_cdn_stripe=true".to_string(),
+                "socks5_safe_media_handshake=true".to_string(),
                 "tls_split_all_domains=true".to_string(),
                 "ws_http_fallback=true".to_string(),
-            ],
-        );
-    }
-
-    if trigger_media_rescue {
-        crate::lwarn!(
-            "[AutoPilot][EmergencyRescue] Hard media outage detected on DC{}; enabling stripe/safe-handshake/HTTP80 rescue",
-            dc_id
-        );
-        crate::config::set_media_cdn_stripe_enabled(true);
-        crate::config::set_socks5_safe_media_handshake_enabled(true);
-        crate::config::set_tls_split_all_domains_enabled(true);
-        crate::config::set_ws_http_fallback_enabled(true);
-        let mut actions = vec![
-            "media_cdn_stripe=true".to_string(),
-            "socks5_safe_media_handshake=true".to_string(),
-            "tls_split_all_domains=true".to_string(),
-            "ws_http_fallback=true".to_string(),
-        ];
-        if crate::config::get_media_gateway_mode() == crate::config::MEDIA_GATEWAY_DEFAULT {
-            crate::config::set_media_gateway_mode(crate::config::MEDIA_GATEWAY_FLOWSEAL_220);
-            actions.push("media_gateway_mode=flowseal_220".to_string());
+            ];
+            if crate::config::get_media_gateway_mode() == crate::config::MEDIA_GATEWAY_DEFAULT {
+                crate::config::set_media_gateway_mode(crate::config::MEDIA_GATEWAY_FLOWSEAL_220);
+                actions.push("media_gateway_mode=flowseal_220".to_string());
+            }
+            record_emergency_rescue("media_outage_rescue", actions);
+        } else {
+            crate::lwarn!(
+                "[AutoPilot][EmergencyRescue] Persistent media outage on DC{}; escalating to Stage 2 multisplit/fragment/padding rescue",
+                dc_id
+            );
+            crate::config::set_tls_split_mode_str("multisplit");
+            crate::config::set_tls_split_delay_ms(12);
+            crate::config::set_tls_record_fragment_enabled(true);
+            crate::ws::set_tls_record_padding_enabled(true);
+            crate::config::SOCKS5_OPTIMISTIC_RESPONSE.store(false, Ordering::Relaxed);
+            crate::balancer::BALANCER.write().reset_ranking();
+            record_emergency_rescue(
+                "media_outage_rescue_stage2",
+                vec![
+                    "tls_split_mode=multisplit".to_string(),
+                    "tls_split_delay_ms=12".to_string(),
+                    "tls_record_fragment=true".to_string(),
+                    "tls_record_padding=true".to_string(),
+                    "socks5_optimistic=false".to_string(),
+                ],
+            );
         }
-        record_emergency_rescue("media_outage_rescue", actions);
     }
 
-    if let Some((round, route_key)) = trigger_full_auto_escalation {
-        if let Ok(handle) = Handle::try_current() {
+    if let Some((attempt, route_key)) = trigger_full_auto_escalation {
+        let mut started_ok = false;
+        if let Some(handle) = Handle::try_current().ok().or_else(crate::try_runtime_handle) {
             let is_socks = crate::SOCKS5_RUNNING.load(Ordering::Relaxed);
             let local_mode = if is_socks { "socks5" } else { "mtproto" };
             let already_running = ACTIVE_RUN.lock().status.state == "running";
             if !already_running {
                 crate::linfo!(
-                    "[AutoPilot] Triggering background escalation round {} for DC{} ({})",
-                    round,
+                    "[AutoPilot] Triggering background escalation attempt {}/3 for DC{} ({})",
+                    attempt,
                     dc_id,
                     if is_media { "media" } else { "chat" }
                 );
-                let _ = start_auto_calibration(
+                started_ok = start_auto_calibration(
                     &handle,
                     &route_key,
                     local_mode,
                     true,
                     DEFAULT_CALIBRATION_TIMEOUT_MS,
-                );
+                ) == 0;
             }
         }
-        PLANE_HEALTH.lock().recalibration_in_flight = false;
+        if !started_ok {
+            PLANE_HEALTH.lock().recalibration_in_flight = false;
+        }
     }
 }
 
@@ -2363,15 +2653,28 @@ async fn run_calibration_pipeline(
         if rotated_domains.len() > 2 {
             rotated_domains.rotate_left(2);
         }
-        let hardened_matrix = MatrixCandidate {
-            use_tls: true,
-            split_sni: true,
-            split_all: true,
-            split_mode: "multisplit",
-            split_delay_ms: 12,
-            record_fragment: true,
-            tls_padding: true,
-            fingerprint: "chrome",
+        let hardened_matrix = if final_matrix.split_mode == "multisplit" && final_matrix.tls_padding {
+            MatrixCandidate {
+                use_tls: true,
+                split_sni: true,
+                split_all: true,
+                split_mode: "byte_2",
+                split_delay_ms: 15,
+                record_fragment: true,
+                tls_padding: true,
+                fingerprint: "firefox",
+            }
+        } else {
+            MatrixCandidate {
+                use_tls: true,
+                split_sni: true,
+                split_all: true,
+                split_mode: "multisplit",
+                split_delay_ms: 12,
+                record_fragment: true,
+                tls_padding: true,
+                fingerprint: "chrome",
+            }
         };
         let failing_slots: Vec<(i32, bool)> = dc_results
             .iter()
@@ -2533,7 +2836,15 @@ async fn run_calibration_pipeline(
             }
         }
         if recovered_in_r3 {
-            final_matrix = http80_matrix;
+            if chats_alive > 0 && media_alive == 0 {
+                // Chats already succeeded over TLS 443; keep TLS on and enable HTTP/80 fallback
+                // plus safe non-optimistic media handshakes instead of globally disabling TLS.
+                let mut p = working.lock();
+                p.ws_http_fallback = true;
+                p.socks5_safe_media_handshake = true;
+            } else {
+                final_matrix = http80_matrix;
+            }
         }
         chats_alive = dc_results.iter().filter(|e| !e.is_media && e.alive).count();
         media_alive = dc_results.iter().filter(|e| e.is_media && e.alive).count();
@@ -2598,9 +2909,20 @@ async fn run_calibration_pipeline(
     let chosen_socks5_opt = !media_slow_or_failed && !detected_16kb;
 
     let mut pins = Vec::new();
-    let mut used_domains = std::collections::HashSet::new();
+    let mut seen_domains = std::collections::HashSet::new();
+    let mut pinned_slots = std::collections::HashSet::new();
     for entry in &dc_results {
-        if entry.alive && !entry.domain.is_empty() && used_domains.insert(entry.domain.clone()) {
+        if entry.alive && !entry.domain.is_empty() && seen_domains.insert(entry.domain.clone()) {
+            pinned_slots.insert((entry.dc_id, entry.is_media));
+            pins.push(DcDomainPin {
+                dc_id: entry.dc_id,
+                is_media: entry.is_media,
+                domain: entry.domain.clone(),
+            });
+        }
+    }
+    for entry in &dc_results {
+        if entry.alive && !entry.domain.is_empty() && pinned_slots.insert((entry.dc_id, entry.is_media)) {
             pins.push(DcDomainPin {
                 dc_id: entry.dc_id,
                 is_media: entry.is_media,
@@ -2745,12 +3067,30 @@ async fn run_calibration_pipeline(
     {
         let mut ph = PLANE_HEALTH.lock();
         ph.snapshot.network_online = route_online;
-        ph.snapshot.route_fingerprint = route_fp;
-        ph.snapshot.chats_alive_count = chats_alive;
+        ph.snapshot.route_fingerprint = route_fp.clone();
+        if ph.last_online_fingerprint.is_empty() && route_online {
+            ph.last_online_fingerprint = route_fp;
+        }
+        ph.chats_alive_dcs.clear();
+        ph.media_alive_dcs.clear();
+        for entry in &final_profile.dc_health {
+            if entry.alive {
+                if entry.is_media {
+                    ph.media_alive_dcs.insert(entry.dc_id);
+                } else {
+                    ph.chats_alive_dcs.insert(entry.dc_id);
+                }
+            }
+        }
+        ph.snapshot.chats_alive_count = chats_alive.max(ph.chats_alive_dcs.len());
         ph.snapshot.chats_ok = chats_alive > 0;
-        ph.snapshot.media_alive_count = media_alive;
+        ph.snapshot.media_alive_count = media_alive.max(ph.media_alive_dcs.len());
         ph.snapshot.media_ok = media_alive > 0;
-        ph.snapshot.escalation_round = escalation_round;
+        ph.snapshot.pipeline_escalation_round = escalation_round;
+        ph.snapshot.escalation_round = ph
+            .snapshot
+            .runtime_escalation_attempts
+            .max(escalation_round);
         ph.recalibration_in_flight = false;
     }
     apply_calibrated_profile(&final_profile);
@@ -2774,15 +3114,28 @@ async fn refine_missing_dcs_in_background(
     let Some(mut profile) = snapshot_profile else {
         return;
     };
+    let split_mode = match profile.tls_split_mode.as_str() {
+        "byte_2" => "byte_2",
+        "byte_5" => "byte_5",
+        "multisplit" => "multisplit",
+        _ => "sni_mid",
+    };
+    let fingerprint = match profile.tls_fingerprint.as_str() {
+        "firefox" => "firefox",
+        "safari" => "safari",
+        "ios" => "ios",
+        "randomized" => "randomized",
+        _ => "chrome",
+    };
     let matrix = MatrixCandidate {
         use_tls: profile.tls_enabled,
         split_sni: profile.tls_client_hello_split,
         split_all: profile.tls_split_all_domains,
-        split_mode: "sni_mid",
+        split_mode,
         split_delay_ms: profile.tls_split_delay_ms,
         record_fragment: profile.tls_record_fragment,
         tls_padding: profile.tls_record_padding,
-        fingerprint: "chrome",
+        fingerprint,
     };
     let all_slots: &[(i32, bool)] = &[
         (1, false),
@@ -2923,6 +3276,7 @@ pub fn start_auto_calibration(
                 emergency_rescue_reason: String::new(),
                 emergency_rescue_actions: Vec::new(),
                 emergency_rescue_at_ms: 0,
+                emergency_rescue_recovered: false,
                 applied_profile: Some(cached),
                 error: String::new(),
             };
@@ -2957,6 +3311,7 @@ pub fn start_auto_calibration(
             emergency_rescue_reason: String::new(),
             emergency_rescue_actions: Vec::new(),
             emergency_rescue_at_ms: 0,
+            emergency_rescue_recovered: false,
             applied_profile: None,
             error: String::new(),
         };
@@ -3500,6 +3855,11 @@ mod tests {
         let prev_mode = get_auto_pilot_mode();
         let prev_split = crate::ws::is_tls_client_hello_split_enabled();
         let prev_split_all = crate::config::is_tls_split_all_domains_enabled();
+        let prev_split_mode = crate::config::get_tls_split_mode_str();
+        let prev_split_delay = crate::config::get_tls_split_delay_ms();
+        let prev_frag = crate::config::is_tls_record_fragment_enabled();
+        let prev_pad = crate::ws::is_tls_record_padding_enabled();
+        let prev_opt = crate::config::SOCKS5_OPTIMISTIC_RESPONSE.load(Ordering::Relaxed);
         let prev_http_fb = crate::config::is_ws_http_fallback_enabled();
         let prev_stripe = crate::config::is_media_cdn_stripe_enabled();
         let prev_safe_hs = crate::config::is_socks5_safe_media_handshake_enabled();
@@ -3517,42 +3877,41 @@ mod tests {
         crate::config::set_media_gateway_mode(crate::config::MEDIA_GATEWAY_DEFAULT);
         {
             let mut ph = PLANE_HEALTH.lock();
+            reset_plane_health_for_handover(&mut ph);
             ph.snapshot.network_online = true;
-            ph.chats_seen_success = false;
-            ph.media_seen_success = false;
-            ph.snapshot.chats_consecutive_fails = 0;
-            ph.snapshot.media_consecutive_fails = 0;
         }
         for _ in 0..4 {
-            record_plane_outcome(2, false, false, 0);
+            record_plane_outcome_at(2, false, false, 0, 100_000);
             record_runtime_stall(16 * 1024);
         }
         assert!(!crate::ws::is_tls_client_hello_split_enabled());
         assert!(!crate::config::is_ws_http_fallback_enabled());
         assert!(!get_live_autopilot_telemetry().emergency_rescue_applied);
 
-        // 2. Mode EMERGENCY_RESCUE: leaves healthy sessions untouched, rescues hard Chat & Media outages explicitly.
+        // 2. Mode EMERGENCY_RESCUE: leaves healthy sessions untouched, rescues startup AND mid-session outages.
         set_auto_pilot_mode(AUTOPILOT_MODE_EMERGENCY_RESCUE);
         assert_eq!(get_auto_pilot_mode(), AUTOPILOT_MODE_EMERGENCY_RESCUE);
         assert!(!is_auto_pilot_enabled());
 
-        record_plane_outcome(2, false, true, 128);
+        record_plane_outcome_at(2, false, true, 128, 100_000);
         assert!(!crate::config::is_ws_http_fallback_enabled());
         assert!(!get_live_autopilot_telemetry().emergency_rescue_applied);
 
-        // Simulate hard Media outage (3 fails without prior media success on this gen)
+        // Simulate hard Media outage (3 fails without prior media success on this gen) -> Stage 1
         {
             let mut ph = PLANE_HEALTH.lock();
             ph.media_seen_success = false;
+            ph.emergency_rescue_stage_media = 0;
             ph.snapshot.media_consecutive_fails = 0;
             ph.snapshot.network_online = true;
         }
-        record_plane_outcome(4, true, false, 0);
-        record_plane_outcome(4, true, false, 0);
-        record_plane_outcome(4, true, false, 0);
+        for _ in 0..3 {
+            record_plane_outcome_at(4, true, false, 0, 105_000);
+        }
 
         let snap = get_live_autopilot_telemetry();
         assert!(snap.emergency_rescue_applied);
+        assert!(!snap.emergency_rescue_recovered);
         assert_eq!(snap.emergency_rescue_reason, "media_outage_rescue");
         assert!(crate::config::is_media_cdn_stripe_enabled());
         assert!(crate::config::is_socks5_safe_media_handshake_enabled());
@@ -3562,29 +3921,194 @@ mod tests {
             crate::config::MEDIA_GATEWAY_FLOWSEAL_220
         );
 
-        // Simulate hard Chat outage after reset
-        {
-            let mut ph = PLANE_HEALTH.lock();
-            ph.chats_seen_success = false;
-            ph.snapshot.chats_consecutive_fails = 0;
-        }
+        // Once media traffic recovers with >0 bytes, emergency_rescue_recovered flips true.
+        record_plane_outcome_at(4, true, true, 2048, 110_000);
+        assert!(get_live_autopilot_telemetry().emergency_rescue_recovered);
+
+        // Mid-session Chat outage after prior success at t=100_000: 5 fails at t=120_000 (>= 15s gap) -> Stage 1
         crate::ws::set_tls_client_hello_split_enabled(false);
-        record_plane_outcome(2, false, false, 0);
-        record_plane_outcome(2, false, false, 0);
-        record_plane_outcome(2, false, false, 0);
+        for _ in 0..5 {
+            record_plane_outcome_at(2, false, false, 0, 120_000);
+        }
         let snap2 = get_live_autopilot_telemetry();
         assert!(snap2.emergency_rescue_applied);
+        assert!(!snap2.emergency_rescue_recovered);
         assert_eq!(snap2.emergency_rescue_reason, "chat_outage_rescue");
         assert!(crate::ws::is_tls_client_hello_split_enabled());
 
+        // Stage 2 escalation after >= 20s + 3 more failures, then capped cleanly at Stage 2.
+        crate::config::set_tls_split_mode_str("sni_mid");
+        crate::config::set_tls_record_fragment_enabled(false);
+        crate::ws::set_tls_record_padding_enabled(false);
+        for _ in 0..3 {
+            record_plane_outcome_at(2, false, false, 0, 145_000);
+        }
+        let snap3 = get_live_autopilot_telemetry();
+        assert_eq!(snap3.emergency_rescue_reason, "chat_outage_rescue_stage2");
+        assert_eq!(crate::config::get_tls_split_mode_str(), "multisplit");
+        assert!(crate::config::is_tls_record_fragment_enabled());
+        assert!(crate::ws::is_tls_record_padding_enabled());
+        assert!(!crate::config::SOCKS5_OPTIMISTIC_RESPONSE.load(Ordering::Relaxed));
+
+        // Further failures must NOT exceed Stage 2 on the same plane.
+        {
+            let ph = PLANE_HEALTH.lock();
+            assert_eq!(ph.emergency_rescue_stage_chat, 2);
+        }
+
         // Restore prior state cleanly
+        {
+            let mut ph = PLANE_HEALTH.lock();
+            reset_plane_health_for_handover(&mut ph);
+        }
         crate::ws::set_tls_client_hello_split_enabled(prev_split);
         crate::config::set_tls_split_all_domains_enabled(prev_split_all);
+        crate::config::set_tls_split_mode_str(prev_split_mode);
+        crate::config::set_tls_split_delay_ms(prev_split_delay);
+        crate::config::set_tls_record_fragment_enabled(prev_frag);
+        crate::ws::set_tls_record_padding_enabled(prev_pad);
+        crate::config::SOCKS5_OPTIMISTIC_RESPONSE.store(prev_opt, Ordering::Relaxed);
         crate::config::set_ws_http_fallback_enabled(prev_http_fb);
         crate::config::set_media_cdn_stripe_enabled(prev_stripe);
         crate::config::set_socks5_safe_media_handshake_enabled(prev_safe_hs);
         crate::config::set_media_gateway_mode(prev_gw);
         set_auto_pilot_mode(prev_mode);
+    }
+
+    #[test]
+    fn full_auto_runtime_escalation_respects_three_round_cap_across_pipeline() {
+        let _lock = AUTOPILOT_TEST_LOCK.lock();
+        let prev_mode = get_auto_pilot_mode();
+        let prev_active = ACTIVE_RUN.lock().status.clone();
+
+        set_auto_pilot_mode(AUTOPILOT_MODE_FULL_AUTO);
+        {
+            let mut ph = PLANE_HEALTH.lock();
+            reset_plane_health_for_handover(&mut ph);
+            ph.generation = crate::generation_guard::current_network();
+            ph.snapshot.network_online = true;
+            ph.snapshot.route_fingerprint = "v4:192.168.1.10|v6:".to_string();
+        }
+
+        // Trigger 1 at t=10_000 (initial attempt when last_escalation_ms == 0).
+        // Outside Tokio runtime, start_auto_calibration cannot spawn, so recalibration_in_flight clears;
+        // runtime_escalation_attempts stays incremented (never reset by pipeline finish).
+        for _ in 0..3 {
+            record_plane_outcome_at(2, false, false, 0, 10_000);
+        }
+        assert_eq!(PLANE_HEALTH.lock().snapshot.runtime_escalation_attempts, 1);
+        assert!(!PLANE_HEALTH.lock().recalibration_in_flight);
+
+        // Cooldown guard: attempt 2 requires 45_000ms after attempt 1 (blocked at t=30_000).
+        for _ in 0..3 {
+            record_plane_outcome_at(2, false, false, 0, 30_000);
+        }
+        assert_eq!(PLANE_HEALTH.lock().snapshot.runtime_escalation_attempts, 1);
+
+        // Simulate pipeline finishing with pipeline_escalation_round=1: must NOT clear runtime_escalation_attempts!
+        {
+            let mut ph = PLANE_HEALTH.lock();
+            ph.snapshot.pipeline_escalation_round = 1;
+            ph.snapshot.escalation_round = ph.snapshot.runtime_escalation_attempts.max(1);
+        }
+
+        // Attempt 2 at t=60_000 (>= 45s cooldown)
+        for _ in 0..3 {
+            record_plane_outcome_at(4, true, false, 0, 60_000);
+        }
+        assert_eq!(PLANE_HEALTH.lock().snapshot.runtime_escalation_attempts, 2);
+
+        // Attempt 3 at t=190_000 (>= 120s cooldown)
+        for _ in 0..3 {
+            record_plane_outcome_at(2, false, false, 0, 190_000);
+        }
+        assert_eq!(PLANE_HEALTH.lock().snapshot.runtime_escalation_attempts, 3);
+
+        // Attempt 4 at t=500_000 MUST be blocked by hard cap of 3 attempts per generation.
+        for _ in 0..5 {
+            record_plane_outcome_at(2, false, false, 0, 500_000);
+        }
+        assert_eq!(PLANE_HEALTH.lock().snapshot.runtime_escalation_attempts, 3);
+
+        {
+            let mut ph = PLANE_HEALTH.lock();
+            reset_plane_health_for_handover(&mut ph);
+        }
+        ACTIVE_RUN.lock().status = prev_active;
+        set_auto_pilot_mode(prev_mode);
+    }
+
+    #[test]
+    fn native_route_transition_handles_offline_recovery_and_handover() {
+        let mut ph = PlaneHealthState {
+            generation: 1,
+            last_online_fingerprint: String::new(),
+            chats_seen_success: true,
+            media_seen_success: false,
+            last_chat_success_ms: 1000,
+            last_media_success_ms: 0,
+            emergency_rescue_stage_chat: 1,
+            emergency_rescue_stage_media: 0,
+            last_emergency_rescue_ms: 1000,
+            chats_alive_dcs: HashSet::from([2]),
+            media_alive_dcs: HashSet::new(),
+            recalibration_in_flight: false,
+            snapshot: PlaneHealthSnapshot {
+                network_online: true,
+                route_fingerprint: String::new(),
+                chats_consecutive_fails: 2,
+                runtime_escalation_attempts: 2,
+                ..PlaneHealthSnapshot::default()
+            },
+        };
+
+        assert_eq!(
+            evaluate_route_transition(&mut ph, true, "v4:192.168.1.5|v6:"),
+            RouteTransitionAction::InitialRecorded
+        );
+        assert_eq!(
+            evaluate_route_transition(&mut ph, true, "v4:192.168.1.5|v6:"),
+            RouteTransitionAction::None
+        );
+
+        // Drop offline: preserve last_online_fingerprint while marking route offline.
+        assert_eq!(
+            evaluate_route_transition(&mut ph, false, "offline"),
+            RouteTransitionAction::WentOffline
+        );
+        assert!(!ph.snapshot.network_online);
+        assert_eq!(ph.last_online_fingerprint, "v4:192.168.1.5|v6:");
+
+        // Recover on same Wi-Fi IP: RecoveredSameRoute without wiping generation.
+        assert_eq!(
+            evaluate_route_transition(&mut ph, true, "v4:192.168.1.5|v6:"),
+            RouteTransitionAction::RecoveredSameRoute
+        );
+        assert!(ph.snapshot.network_online);
+
+        // Drop offline again and come back on Cellular IP -> Handover(after_offline=true) + budget reset!
+        assert_eq!(
+            evaluate_route_transition(&mut ph, false, "offline"),
+            RouteTransitionAction::WentOffline
+        );
+        assert_eq!(
+            evaluate_route_transition(&mut ph, true, "v4:10.0.0.2|v6:fe80::1"),
+            RouteTransitionAction::Handover {
+                prev_fp: "v4:192.168.1.5|v6:".to_string(),
+                after_offline: true,
+            }
+        );
+        assert_eq!(ph.snapshot.runtime_escalation_attempts, 0);
+        assert_eq!(ph.emergency_rescue_stage_chat, 0);
+
+        // Direct Wi-Fi <-> Cellular handover while staying online -> Handover(after_offline=false).
+        assert_eq!(
+            evaluate_route_transition(&mut ph, true, "v4:192.168.1.99|v6:"),
+            RouteTransitionAction::Handover {
+                prev_fp: "v4:10.0.0.2|v6:fe80::1".to_string(),
+                after_offline: false,
+            }
+        );
     }
 
     #[test]

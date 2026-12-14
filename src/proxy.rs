@@ -1971,6 +1971,10 @@ pub async fn dispatch_mtproto_uplink(
                     let _ = ws.close().await;
                 });
                 if !from_pool {
+                    if !cancel_token.is_cancelled() && !crate::network_profile::is_network_offline() {
+                        crate::autopilot::record_plane_outcome(dc, is_media, false, 0);
+                        crate::autopilot::maybe_detect_native_network_change("mtproto");
+                    }
                     return false;
                 }
                 ldebug!(
@@ -1981,12 +1985,20 @@ pub async fn dispatch_mtproto_uplink(
                 let Some((fresh_ws, fresh_domain, fresh_worker, _)) =
                     cfproxy_acquire_fresh_ws(pool, dc, is_media, &cancel_token).await
                 else {
+                    if !cancel_token.is_cancelled() && !crate::network_profile::is_network_offline() {
+                        crate::autopilot::record_plane_outcome(dc, is_media, false, 0);
+                        crate::autopilot::maybe_detect_native_network_change("mtproto");
+                    }
                     return false;
                 };
                 if fresh_ws.send(relay_init).await.is_err() {
                     tokio::spawn(async move {
                         let _ = fresh_ws.close().await;
                     });
+                    if !cancel_token.is_cancelled() && !crate::network_profile::is_network_offline() {
+                        crate::autopilot::record_plane_outcome(dc, is_media, false, 0);
+                        crate::autopilot::maybe_detect_native_network_change("mtproto");
+                    }
                     return false;
                 }
                 (fresh_ws, fresh_domain, fresh_worker)
@@ -2023,6 +2035,10 @@ pub async fn dispatch_mtproto_uplink(
             .await;
             return true;
         }
+        if !cancel_token.is_cancelled() && !crate::network_profile::is_network_offline() {
+            crate::autopilot::record_plane_outcome(dc, is_media, false, 0);
+            crate::autopilot::maybe_detect_native_network_change("mtproto");
+        }
     }
 
     // Direct TCP Fallback категорически запрещен (заблокирован ТСПУ в РФ): сессия прерывается
@@ -2058,6 +2074,7 @@ pub async fn handle_client(
     let label = peer;
 
     set_client_sock_opts(&conn);
+    crate::autopilot::maybe_detect_native_network_change("mtproto");
 
     if crate::cfproxy::is_uplink_temporarily_blocked() && !pool.has_any_ready() {
         tokio::select! {

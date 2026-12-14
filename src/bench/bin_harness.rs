@@ -155,6 +155,7 @@ struct LoadedEngineFfi {
     get_socket_buffer_status_json: Option<FnGetStr>,
     set_battery_qos: Option<FnSetInt>,
     get_battery_qos_level: Option<FnGetPort>,
+    set_runtime_worker_threads: Option<FnSetIntRc>,
     set_device_power_telemetry: Option<FnSetTelemetry>,
     get_stats_json: Option<FnGetStr>,
     get_warm_pool_status_json: Option<FnGetStr>,
@@ -203,6 +204,8 @@ impl LoadedEngineFfi {
             resolve_sym!(lib, "GetSocketBufferStatusJson", FnGetStr, count);
         let set_battery_qos = resolve_sym!(lib, "SetBatteryQoSLevel", FnSetInt, count);
         let get_battery_qos_level = resolve_sym!(lib, "GetBatteryQoSLevel", FnGetPort, count);
+        let set_runtime_worker_threads =
+            resolve_sym!(lib, "SetRuntimeWorkerThreads", FnSetIntRc, count);
         let set_device_power_telemetry =
             resolve_sym!(lib, "SetDevicePowerTelemetry", FnSetTelemetry, count);
         let get_stats_json = resolve_sym!(lib, "GetStatsJson", FnGetStr, count);
@@ -246,6 +249,7 @@ impl LoadedEngineFfi {
             get_socket_buffer_status_json,
             set_battery_qos,
             get_battery_qos_level,
+            set_runtime_worker_threads,
             set_device_power_telemetry,
             get_stats_json,
             get_warm_pool_status_json,
@@ -1170,6 +1174,20 @@ pub fn run_external_binary_worker(
     }
     let sha256 = file_sha256_hex(bin_path)?;
     let ffi = LoadedEngineFfi::load(bin_path)?;
+
+    // Apply requested runtime worker threads BEFORE run_cffi_lifecycle_audit initializes Tokio.
+    if let Some(ref cfg_json) = cfg.engine_config_json {
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(cfg_json) {
+            if let Some(wt) = parsed.get("worker_threads").and_then(|v| {
+                v.as_i64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+            }) {
+                if let Some(set_wt) = ffi.set_runtime_worker_threads {
+                    let _ = unsafe { set_wt(wt as c_int) };
+                }
+            }
+        }
+    }
 
     // Run real C-FFI audit against the loaded library first
     ffi.run_cffi_lifecycle_audit()?;
