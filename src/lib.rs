@@ -664,6 +664,11 @@ pub extern "C" fn GetSocks5ListenPort() -> c_int {
     }
 }
 
+#[inline]
+pub(crate) fn requested_runtime_threads() -> usize {
+    REQUESTED_RUNTIME_THREADS.load(Ordering::Acquire)
+}
+
 #[no_mangle]
 pub extern "C" fn SetRuntimeWorkerThreads(threads: c_int) -> c_int {
     if threads <= 0 {

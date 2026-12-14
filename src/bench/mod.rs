@@ -1187,8 +1187,13 @@ pub fn run_blocking(
     let worker_threads = cfg
         .worker_threads
         .unwrap_or_else(|| {
-            let (min_t, max_t) = crate::platform::default_runtime_thread_bounds();
-            cpu_cores.clamp(min_t, max_t)
+            let requested = crate::requested_runtime_threads();
+            if requested > 0 {
+                requested
+            } else {
+                let (min_t, max_t) = crate::platform::default_runtime_thread_bounds();
+                cpu_cores.clamp(min_t, max_t)
+            }
         })
         .clamp(1, 16);
 
@@ -1945,6 +1950,33 @@ mod tests {
         sanitize_report_for_output(&mut rep);
         assert_eq!(rep.platform.device_label, "Host");
         assert_eq!(rep.binary_meta.unwrap().path, "mirrlyengine.dll");
+    }
+
+    #[test]
+    fn engine_config_json_worker_threads_is_honored_in_internal_bench() {
+        let prev_req = crate::requested_runtime_threads();
+        let prev_ap = crate::autopilot::get_auto_pilot_mode();
+        let cfg = BenchConfig {
+            mode: "quick".to_string(),
+            duration_secs: Some(1),
+            concurrency: Some(2),
+            worker_threads: None,
+            inject_rtt_ms: 0,
+            include_micro: false,
+            include_live_probe: false,
+            live_probe_domain: None,
+            device_label: Some("worker-threads-test".to_string()),
+            device_offline_confirmed: false,
+            engine_config_json: Some(r#"{"worker_threads":3,"autopilot_mode":0}"#.to_string()),
+        };
+        let rep = run_blocking(cfg, CancellationToken::new(), None).expect("quick bench succeeds");
+        assert_eq!(rep.platform.worker_threads, 3);
+        let eff = rep.effective_settings.expect("effective_settings present");
+        assert_eq!(eff["worker_threads"].as_i64(), Some(3));
+        assert_eq!(eff["autopilot_mode"].as_i64(), Some(0));
+
+        let _ = crate::SetRuntimeWorkerThreads(prev_req as std::os::raw::c_int);
+        crate::autopilot::set_auto_pilot_mode(prev_ap);
     }
 }
 
