@@ -16,11 +16,6 @@ bench-cli = ["bench-runner"]
 heartbeat-test-utils = []
 jni = []
 
-[[bin]]
-name = "mirrlybench"
-path = "src/bin/mirrlybench.rs"
-required-features = ["bench-cli"]
-
 [dependencies]
 tokio = { version = "1.40", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }
 tokio-util = "0.7"

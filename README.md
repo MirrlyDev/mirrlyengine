@@ -80,8 +80,8 @@
 * **Обход ТСПУ/DPI, DNS и энергоадаптивный QoS**:
   * Настраиваемое разрезание `ClientHello` (`sni_mid`, `byte_2`, `byte_5`, `multisplit`, задержка `delay_ms`, `record_fragment`), TLS 1.3 `TLSInnerPlaintext` AEAD padding (`PaddedTls13AeadAlgorithm`), браузерные профили TLS (`chrome`, `firefox`, `safari`, `ios`, `randomized`), управление `TCP_MSS` (`SetTcpMss`) и `TCP_NODELAY`, выбор DoH-резолвера (`auto`, `system_only`, `yandex`, `adguard`, `cloudflare_clean`, `comss`) и ограничение возраста сокетов в пуле (`SetZombiePoolMaxAgeSecs`).
   * Тепловой и батарейный QoS уровней `0`/`1`/`2` (`SetBatteryQoSLevel`, `SetDevicePowerTelemetry`) с неблокирующим чтением `sysfs` на Android/Linux при отсутствии телеметрии от хоста.
-* **Встроенный бенчмарк-стенд и симулятор операторов (`src/bench/*`, `src/bin/mirrlybench.rs`)**:
-  * Полностью изолированные прогоны внутри процесса (без влияния на рабочий `STATS`) через C-FFI/JNI или автономный бинарник `mirrlybench` (включая A/B-сравнение скомпилированных `.so`/`.dll` и симуляцию 6 российских мобильных сетей).
+* **Встроенный бенчмарк-стенд и симулятор операторов (`src/bench/*`)**:
+  * Полностью изолированные прогоны внутри процесса (без влияния на рабочий `STATS`) через C-FFI/JNI (`StartEngineBenchmark`) и библиотечный модуль `mirrlyengine::bench` (`feature = "bench-cli"`, используется в репозитории [MirrlyBench](https://github.com/joycecurcirt539-dot/MirrlyBench) для Android и ПК CLI).
 
 ---
 
@@ -223,7 +223,7 @@ flowchart TD
 | [src/generation_guard.rs](src/generation_guard.rs) | Атомарные счётчики поколений сети (`NETWORK_GENERATION`) и конфигурации (`CONFIG_GENERATION`) для отсечения устаревших задач. |
 | [src/tls_observability.rs](src/tls_observability.rs) | Метрики TLS-рукопожатий (доля возобновлённых сессий, минимальное/среднее/максимальное время, ошибки). |
 | [src/prober.rs](src/prober.rs) | Нативные проберы: TCP-пинг (`PingHost`), проверка воркера (`PingWorker`) и проверка транспорта (`ProbeTransportHealth`). |
-| [src/bench/](src/bench/mod.rs) и [src/bin/mirrlybench.rs](src/bin/mirrlybench.rs) | Изолированный бенчмарк-стенд (фича `bench-runner`), симулятор операторов РФ (`carrier_sim.rs`), тест энерговыживаемости (`energy_survival.rs`), внешний драйвер бинарников (`external_engine.rs`, `bin_harness.rs`) и CLI `mirrlybench` (фича `bench-cli`). |
+| [src/bench/](src/bench/mod.rs) | Изолированный бенчмарк-стенд (фича `bench-runner`), симулятор операторов РФ (`carrier_sim.rs`), тест энерговыживаемости (`energy_survival.rs`) и внешний драйвер бинарников (`external_engine.rs`, `bin_harness.rs`, фича `bench-cli` для [MirrlyBench](https://github.com/joycecurcirt539-dot/MirrlyBench)). |
 
 ---
 
@@ -258,19 +258,17 @@ flowchart TD
 
 ---
 
-## 6. Изолированный бенчмарк и симулятор мобильных сетей (`mirrlybench`)
+## 6. Изолированный бенчмарк и симулятор мобильных сетей (`mirrlyengine::bench`)
 
-Модуль `src/bench/` (включается фичей `bench-runner`) позволяет запускать диагностику внутри клиентского приложения через `StartEngineBenchmark` либо как отдельный CLI-инструмент `mirrlybench` (`--features bench-cli`). Внутренние прогоны полностью изолированы от глобального `STATS` и рабочих слушателей движка.
+Модуль `src/bench/` (включается фичей `bench-runner`, а расширенный драйвер внешних бинарников — фичей `bench-cli`) позволяет запускать диагностику внутри клиентского приложения через `StartEngineBenchmark`, а также служит библиотечной основой для отдельного проекта [MirrlyBench](https://github.com/joycecurcirt539-dot/MirrlyBench) (Android-приложение + ПК CLI `mirrlybench` и HTML-просмотрщик отчётов). Внутренние прогоны полностью изолированы от глобального `STATS` и рабочих слушателей движка.
 
-### Режимы CLI `mirrlybench`
+### Поддерживаемые сценарии и драйверы
 * **Синтетические и энерготесты**: `quick`, `ab_compare`, `energy_soak`, `energy_survival` (проверка 4 доменов Flowseal, переходов Screen OFF/ON и уровней QoS `0`/`1`/`2`), `proxy_thermal_audit`, `gauntlet`, `offline_battery`, `full`.
 * **Симулятор мобильных сетей РФ (`src/bench/carrier_sim.rs`)**:
-  * Режимы `ru_carriers` (локальный симулятор) и `ru_carriers_live` (через живую сеть) моделируют 6 профилей: `ru_mts` (IPv6-first + 464XLAT, CF v6 blackhole, 16 КБ ТСПУ throttle, SNI RST), `ru_megafon` (агрессивный CGNAT 18 с, PMTUD MTU 1300, bufferbloat), `ru_yota`, `ru_beeline`, `ru_t2`, `ru_metro_edge`.
-  * Флаг `--carrier-relay <profile>` запускает локальный релей на `127.0.0.1` поверх Wi-Fi к выбранному `--upstream` (по умолчанию `cloudflare.com:443`) с инъекцией потерь, дросселирования и сбросов.
-* **Чёрноящичный драйвер бинарников и движков (`--bin`, `--bin-a` / `--bin-b`, `--engine`)**:
-  * Запуск и A/B-сравнение скомпилированных `.dll` / `.so` / `.dylib` или сторонних прокси (`mirrly-so:<path>`, `tg-ws-proxy:<path>`, `mtg:<path>`, `telemt:<path>`, `cmd:"..."`, `attach:<host:port>`) в изолированном дочернем процессе.
-  * Поддержка протоколов `--proto`: `socks5`, `socks5-live`, `mtproto`, `mtproto-faketls`, `mtproto-live`, `live-socks5`, `live-mtproto`, а также передача `--engine-config-json <json|@path>` и инспекция `--inspect-settings <so_path>`.
-* **Визуализация (`tools/bench_viewer.html`)**: экспорт автономного HTML-отчёта (`--viewer <path>`), сравнение двух JSON-отчётов (`--compare a.json b.json`) и встроенный локальный веб-сервер (`--serve [port]`).
+  * Режимы `ru_carriers` (локальный симулятор) и `ru_carriers_live` (через живую сеть) моделируют 6 профилей: `ru_mts`, `ru_megafon`, `ru_yota`, `ru_beeline`, `ru_t2`, `ru_metro_edge`, а также интерактивный локальный релей поверх Wi-Fi.
+* **Чёрноящичный драйвер бинарников и движков (`bin_harness.rs`, `external_engine.rs`)**:
+  * Запуск и A/B-сравнение скомпилированных `.dll` / `.so` / `.dylib` или сторонних прокси (`mirrly-so`, `tg-ws-proxy`, `mtg`, `telemt`, `cmd`, `attach`) в изолированном дочернем процессе по протоколам `socks5`, `socks5-live`, `mtproto`, `mtproto-faketls`, `mtproto-live`, `live-socks5`, `live-mtproto`.
+* **Визуализация и CLI**: сам CLI-раннер `mirrlybench` и интерактивный HTML-просмотрщик отчётов вынесены в репозиторий [MirrlyBench](https://github.com/joycecurcirt539-dot/MirrlyBench) (`desktop/`).
 
 ---
 
@@ -301,8 +299,6 @@ mirrlyengine/
 │   │   ├── mod.rs
 │   │   ├── scenarios.rs
 │   │   └── tls_cert.rs
-│   ├── bin/
-│   │   └── mirrlybench.rs                       # CLI-раннер бенчмарков и релей-симулятор
 │   ├── autopilot.rs                             # Автономный 3-режимный AutoPilot, 3-plane escalation и кэш профилей
 │   ├── balancer.rs                              # Пер-DC скоринг доменов и BalancerHealthSummary
 │   ├── bridge.rs                                # Двунаправленный мост TCP <-> WebSocket
@@ -341,9 +337,7 @@ mirrlyengine/
 │   ├── tls_disabled_transport.rs
 │   ├── transport_pool_contract.rs
 │   └── worker_failover_flow_drain.rs
-├── tools/
-│   └── bench_viewer.html                        # Автономный HTML-просмотрщик отчётов mirrlybench
-├── Cargo.toml                                   # Манифест крейта (cdylib, staticlib, rlib, bin mirrlybench)
+├── Cargo.toml                                   # Манифест крейта (cdylib, staticlib, rlib)
 ├── Cargo.lock                                   # Зафиксированное дерево зависимостей
 ├── LICENSE                                      # GNU GPLv3
 └── README.md
@@ -391,9 +385,6 @@ xcodebuild -create-xcframework \
   -library target/aarch64-apple-ios/release/libmirrlyengine.a -headers include \
   -library target/aarch64-apple-ios-sim/release/libmirrlyengine.a -headers include \
   -output target/MirrlyEngine.xcframework
-
-# 4. Запуск автономного бенчмарка mirrlybench
-cargo run --locked --release --features bench-cli --bin mirrlybench -- --mode ru_carriers --duration 60 --viewer target/report.html
 ```
 
 ---
@@ -412,5 +403,6 @@ cargo run --locked --release --features bench-cli --bin mirrlybench -- --mode ru
 * **[Mirrly TG Proxy](https://github.com/joycecurcirt539-dot/Mirrly-TG-Proxy)**: Android-клиент локального прокси (`MTProto` / `SOCKS5` на базе `libmirrlyengine.so` через JNA) и системного VPN.
 * **[MirrlyGram](https://github.com/joycecurcirt539-dot/MirrlyGram)**: модифицированный клиент Telegram для Android со встроенным `libmirrlyengine.so` (через JNI-мост `MirrlyEngineController`).
 * **Mirrly Proxy (Windows Desktop)**: десктопный клиент на базе Rust/Tauri, подключающий `mirrlyengine` как прямую `rlib`-зависимость.
+* **[MirrlyBench](https://github.com/joycecurcirt539-dot/MirrlyBench)**: бенчмарк для Android и ПК (`desktop/`, `mirrlybench` CLI и HTML-отчёты), использующий `mirrlyengine` (`feature = "bench-cli"`).
 * **[Flowseal](https://github.com/Flowseal)**: автор концепции маршрутизации трафика Telegram через Anycast CDN и WebSocket-сессии Cloudflare (`tg-ws-proxy`).
 * **Официальный Telegram-канал**: [@WhyOKyHb](https://t.me/WhyOKyHb) (новости разработки и релизы).
