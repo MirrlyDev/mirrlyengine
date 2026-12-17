@@ -4,7 +4,7 @@
 
 # mirrlyengine
 
-**Кроссплатформенное нативное прокси-ядро на Rust (`Tokio`, `rustls`, `ring`) для `Windows`, `Linux`, `macOS`, `iOS` и `Android` с поддержкой `SOCKS5`, `MTProto FakeTLS`, Anycast CDN ([Flowseal](https://github.com/Flowseal)) и Cloudflare Worker `WSS`**
+**Кроссплатформенное нативное прокси-ядро на Rust (`Tokio`, `rustls`, `ring`, `h2`) для `Windows`, `Linux`, `macOS`, `iOS` и `Android` с поддержкой `SOCKS5`, `MTProto FakeTLS`, `HTTP/2 /api`, автономного `AutoPilot`, Anycast CDN ([Flowseal](https://github.com/Flowseal)) и Cloudflare Worker `WSS`**
 
 <br/>
 
@@ -17,15 +17,15 @@
 <br/>
 [![SOCKS5](https://img.shields.io/badge/Протокол-SOCKS5_RFC_1928_%2F_1929-1E293B)](#3-протоколы-и-обработка-трафика)
 [![MTProto](https://img.shields.io/badge/Протокол-MTProto_Obfuscated2_%2F_FakeTLS-1E293B?logo=telegram&logoColor=26A5E4)](#3-протоколы-и-обработка-трафика)
-[![Cloudflare](https://img.shields.io/badge/Cloudflare-Anycast_%26_Workers-1E293B?logo=cloudflare&logoColor=F38020)](#4-архитектура-и-модули-ядра)
-[![FFI](https://img.shields.io/badge/ABI-78_C--FFI_%7C_33_JNI-1E293B)](#5-справочник-c-ffi-и-jni-интерфейса)
+[![Cloudflare](https://img.shields.io/badge/Cloudflare-Anycast_%26_Workers_%2F_H2-1E293B?logo=cloudflare&logoColor=F38020)](#4-архитектура-и-модули-ядра)
+[![FFI](https://img.shields.io/badge/ABI-101_C--FFI_%7C_65_JNI-1E293B)](#5-справочник-c-ffi-и-jni-интерфейса)
 <br/>
 [![Telegram](https://img.shields.io/badge/Telegram-@WhyOKyHb-1E293B?logo=telegram&logoColor=26A5E4)](https://t.me/WhyOKyHb)
 [![MirrlyGram](https://img.shields.io/badge/Клиент-MirrlyGram-1E293B?logo=github&logoColor=38BDF8)](https://github.com/joycecurcirt539-dot/MirrlyGram)
 [![Mirrly TG Proxy](https://img.shields.io/badge/Прокси-Mirrly_TG_Proxy-1E293B?logo=github&logoColor=38BDF8)](https://github.com/joycecurcirt539-dot/Mirrly-TG-Proxy)
 [![License](https://img.shields.io/badge/GPLv3-1E293B)](LICENSE)
 
-*Единое сетевое ядро маршрутизации трафика Telegram без системного VPN. Поднимает локальные шлюзы `SOCKS5` и `MTProto`, управляет тёплыми пулами WebSocket-сессий через Cloudflare Anycast CDN и пользовательские домены Cloudflare Worker, выполняет DPI-устойчивую фрагментацию и padding TLS-записей и предоставляет встроенную сетевую диагностику.*
+*Единое сетевое ядро маршрутизации трафика Telegram без системного VPN. Поднимает локальные шлюзы `SOCKS5` и `MTProto`, мультиплексирует медиапотоки через `HTTP/2 /api` и тёплые пулы WebSocket поверх Cloudflare Anycast CDN и пользовательских доменов Cloudflare Worker, управляет автономным `AutoPilot` с трёхплоскостной диагностикой и адаптивным тепловым QoS и включает изолированный бенчмарк-стенд `mirrlybench`.*
 
 ---
 
@@ -52,30 +52,36 @@
 3. [Протоколы и обработка трафика](#3-протоколы-и-обработка-трафика)
 4. [Архитектура и модули ядра](#4-архитектура-и-модули-ядра)
 5. [Справочник C-FFI и JNI-интерфейса](#5-справочник-c-ffi-и-jni-интерфейса)
-6. [Структура репозитория, сборка и тестирование](#6-структура-репозитория-сборка-и-тестирование)
-7. [Безопасность, приватность и лицензия](#7-безопасность-приватность-и-лицензия)
-8. [Экосистема и ссылки](#8-экосистема-и-ссылки)
+6. [Изолированный бенчмарк и симулятор мобильных сетей (`mirrlybench`)](#6-изолированный-бенчмарк-и-симулятор-мобильных-сетей-mirrlybench)
+7. [Структура репозитория, сборка и тестирование](#7-структура-репозитория-сборка-и-тестирование)
+8. [Безопасность, приватность и лицензия](#8-безопасность-приватность-и-лицензия)
+9. [Экосистема и ссылки](#9-экосистема-и-ссылки)
 
 ---
 
 ## 1. Назначение и роль репозитория
 
-**`mirrlyengine`** — единый канонический репозиторий нативного прокси-движка экосистемы Mirrly на базе `Tokio`, `rustls 0.23` и `ring 0.17`.
+**`mirrlyengine`** — единый канонический репозиторий нативного прокси-ядра экосистемы Mirrly на базе `Tokio`, `rustls 0.23`, `ring 0.17` и `h2 0.4`.
 
-Клиентские приложения (`Mirrly TG Proxy`, `MirrlyGram`, десктопные и iOS/macOS-клиенты) не хранят у себя локальные копии исходного кода движка, а подключают скомпилированные из этого репозитория бинарные артефакты (`libmirrlyengine.so`, `mirrlyengine.dll`, `libmirrlyengine.dylib`, `libmirrlyengine.a`, `MirrlyEngine.xcframework`) через единый C-заголовок [include/mirrlyengine.h](include/mirrlyengine.h) или JNI-мост `MirrlyEngineController`.
+Клиентские приложения (`Mirrly TG Proxy`, `MirrlyGram`, `Mirrly Proxy` для Windows и будущие клиенты под Linux/macOS/iOS) не дублируют исходный код движка:
+* Мобильные и бинарные клиенты подключают скомпилированные артефакты (`libmirrlyengine.so`, `mirrlyengine.dll`, `libmirrlyengine.dylib`, `libmirrlyengine.a`, `MirrlyEngine.xcframework`) через единый C-заголовок [include/mirrlyengine.h](include/mirrlyengine.h) (`101` функция `C-FFI`) или JNI-мост `MirrlyEngineController` (`65` функций `JNI`).
+* Rust-клиент `Mirrly Proxy` для Windows подключает этот репозиторий напрямую как `rlib`-зависимость в Cargo workspace.
 
-### Что делает движок
-* **Два независимых локальных шлюза (`127.0.0.1`, включая эфемерный порт `0`)**:
-  * **`SOCKS5` (`RFC 1928` / `RFC 1929`)**: аутентификация с проверкой учётных данных за константное время (SHA-256), распознавание IPv4/IPv6-подсетей Telegram (`DC1`–`DC5`, `DC203`, медиа-узлы), управляемый оптимистичный ответ (`SetSocks5Optimistic`), тёплый пул `Socks5WarmSlot` и защищённый прямой TCP-пасстру (`dial_direct_tcp`) для не-Telegram хостов.
-  * **`MTProto` (`Obfuscated2` + `FakeTLS`)**: приём секретов `dd<32_hex>` и `ee<32_hex><domain_hex>`, проверка клиентского `FakeTLS ClientHello` (HMAC-SHA256 + защита от повторов по времени), демультиплексирование по дата-центрам и медиа-потокам, нарезка пакетов через `MsgSplitter` и шардированный тёплый пул `WsPool`.
-* **Устойчивый восходящий транспорт и обход ТСПУ/DPI**:
-  * Два режима аплинка: распределённый пул Cloudflare Anycast CDN ([Flowseal](https://github.com/Flowseal) `kws1..kws5`) и пользовательский Cloudflare Worker `WSS` (`/apiws`).
-  * Управляемая фрагментация `ClientHello` на уровне записей TLS `0x16` и TCP-сегментов (`TlsClientHelloSplitStream`), RFC 8446 `TLSInnerPlaintext` AEAD record padding в TLS 1.3 (`PaddedTls13AeadAlgorithm`, флаг `SetTlsRecordPaddingEnabled`), браузерные профили шифров и ALPN (`chrome`, `firefox`, `safari`) и отдельный чистый профиль `TLS_CONFIG_RELAY` для `/tcp`-релея.
-  * Dual-stack `DoH`-резолвер с `Singleflight`-дедупликацией, гонка подключений `Happy Eyeballs` (RFC 8305) с чередованием IPv6/IPv4, диверсификация кандидатов по `ASN` / префиксам `/24` и `/48` / колокациям `CF-RAY` (`node_independence.rs`) и карантин доменов при `HTTP 429`.
-* **Адаптация к сети и встроенная диагностика**:
-  * Многомерный профиль сети (`NetworkProfile`: тип транспорта, `MTU`, энергосбережение, политика `IPV4_ONLY` / `IPV6_ONLY` / `DUAL_STACK` / `IPV6_PREFERRED`, задержка `Happy Eyeballs`, интервал WebSocket keep-alive `15..=120` с).
-  * Защита от гонок при смене сети (`generation_guard.rs`), ступенчатое восстановление (`recovery.rs`), пер-DC балансировщик (`balancer.rs`) без утечки скоринга `DC2` на другие дата-центры, динамический потолок сокет-буферов ОС до `8 МиБ` (`SetMaxSocketBufferCeiling`), управляемый `TCP_NODELAY` (`SetTcpNoDelay`, по умолчанию `false`) и колбэк защиты дескрипторов `SetProtectSocketCallback` (`VpnService.protect(fd)`).
-  * Нативные неблокирующие проберы (`prober.rs`): `PingHost`, `PingWorker` (классификация `ONLINE`, `RATE_LIMITED_429`, `OFFLINE`) и `ProbeTransportHealth` (режимы `0..=3`).
+### Основные подсистемы
+* **Два локальных шлюза (`127.0.0.1`, включая эфемерный порт `0`)**:
+  * **`SOCKS5` (`RFC 1928` / `RFC 1929`)**: аутентификация за константное время (`SHA-256`), распознавание IPv4/IPv6-подсетей Telegram (`DC1`–`DC5`, `DC203`, медиа-узлы), управляемый 0-RTT оптимистичный ответ (`SetSocks5Optimistic`), тёплый пул `Socks5WarmSlot` и защищённый прямой TCP-пасстру (`dial_direct_tcp`) для сторонних хостов.
+  * **`MTProto` (`Obfuscated2` + `FakeTLS`)**: секреты `dd<32_hex>` и `ee<32_hex><domain_hex>`, верификация `FakeTLS ClientHello` (HMAC-SHA256 и защита от повторов), демультиплексирование по дата-центрам и медиа-потокам, нарезка пакетов `MsgSplitter` и шардированный пул `WsPool`.
+* **Мультиплексированный транспорт `HTTP/2 /api` и WebSocket (`src/cf_h2.rs`, `src/ws.rs`, `src/cfproxy.rs`)**:
+  * Два режима аплинка: распределённый пул Cloudflare Anycast CDN ([Flowseal](https://github.com/Flowseal) `kws1..kws5`) и пользовательский Cloudflare Worker (`WSS /apiws`).
+  * Мультиплексирование дискретных RPC-пакетов MTProto через `HTTP/2 POST /api` (TLS ALPN `h2`) для медиапотоков с автоматическим откатом на WebSocket при отсутствии поддержки `/api` или срабатывании порт-80 rescue.
+* **Автономный `AutoPilot` и единая схема настроек (`src/autopilot.rs`, `src/lib.rs`)**:
+  * Три режима работы: `0` (`off`), `1` (`full_auto`), `2` (`emergency_rescue`).
+  * Трёхплоскостной мониторинг (`network_online`, `chats_ok`, `media_ok`) с эскалацией маршрута, VPN-безопасным переключением (handover), экстренным восстановлением посреди сессии, 7-дневным дисковым кэшем профилей (`autopilot-profiles-cache.json`) и единым JSON ABI настроек (`GetEngineSettingsSchemaJson`, `GetEngineSettingsJson`, `ApplyEngineSettingsJson`).
+* **Обход ТСПУ/DPI, DNS и энергоадаптивный QoS**:
+  * Настраиваемое разрезание `ClientHello` (`sni_mid`, `byte_2`, `byte_5`, `multisplit`, задержка `delay_ms`, `record_fragment`), TLS 1.3 `TLSInnerPlaintext` AEAD padding (`PaddedTls13AeadAlgorithm`), браузерные профили TLS (`chrome`, `firefox`, `safari`, `ios`, `randomized`), управление `TCP_MSS` (`SetTcpMss`) и `TCP_NODELAY`, выбор DoH-резолвера (`auto`, `system_only`, `yandex`, `adguard`, `cloudflare_clean`, `comss`) и ограничение возраста сокетов в пуле (`SetZombiePoolMaxAgeSecs`).
+  * Тепловой и батарейный QoS уровней `0`/`1`/`2` (`SetBatteryQoSLevel`, `SetDevicePowerTelemetry`) с неблокирующим чтением `sysfs` на Android/Linux при отсутствии телеметрии от хоста.
+* **Встроенный бенчмарк-стенд и симулятор операторов (`src/bench/*`, `src/bin/mirrlybench.rs`)**:
+  * Полностью изолированные прогоны внутри процесса (без влияния на рабочий `STATS`) через C-FFI/JNI или автономный бинарник `mirrlybench` (включая A/B-сравнение скомпилированных `.so`/`.dll` и симуляцию 6 российских мобильных сетей).
 
 ---
 
@@ -85,48 +91,57 @@
 
 | Платформа | Артефакты сборки | ABI / Интерфейс | Целевые триплеты Rust |
 | :--- | :--- | :--- | :--- |
-| **Windows** | `mirrlyengine.dll`, `mirrlyengine.dll.lib`, `mirrlyengine.lib`, `.rlib` | `C-FFI` ([mirrlyengine.h](include/mirrlyengine.h)) | `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc` |
+| **Windows** | `mirrlyengine.dll`, `mirrlyengine.dll.lib`, `mirrlyengine.lib`, `.rlib` | `C-FFI` ([mirrlyengine.h](include/mirrlyengine.h)) / Rust `rlib` | `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc` |
 | **Linux** | `libmirrlyengine.so`, `libmirrlyengine.a`, `.rlib` | `C-FFI` ([mirrlyengine.h](include/mirrlyengine.h)) | `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` |
 | **macOS** | `libmirrlyengine.dylib`, `libmirrlyengine.a`, `.rlib` | `C-FFI` (`C` / `C++` / `Swift` / `Obj-C`) | `aarch64-apple-darwin`, `x86_64-apple-darwin` |
 | **iOS** | `libmirrlyengine.a`, `MirrlyEngine.xcframework` | `C-FFI` ([module.modulemap](include/module.modulemap)) | `aarch64-apple-ios`, `aarch64-apple-ios-sim`, `x86_64-apple-ios` |
-| **Android** | `libmirrlyengine.so` (выравнивание `LOAD` `0x4000` / `16 KiB`) | `C-FFI` (JNA / NDK) + `33` методов `JNI` | `aarch64-linux-android`, `armv7-linux-androideabi`, `i686-linux-android`, `x86_64-linux-android` |
+| **Android** | `libmirrlyengine.so` (выравнивание `LOAD` `0x4000` / `16 KiB` для 64-бит) | `C-FFI` (JNA / NDK) + `65` методов `JNI` | `aarch64-linux-android`, `armv7-linux-androideabi`, `x86_64-linux-android`, `i686-linux-android` |
 
-Особенности платформенного слоя ([src/platform.rs](src/platform.rs)):
-* **Android 15+ (`16 KiB` page size)**: в [.cargo/config.toml](.cargo/config.toml) для `aarch64-linux-android` и `x86_64-linux-android` заданы флаги `-Wl,-z,max-page-size=16384` и `-Wl,--build-id=sha1`.
-* **macOS и iOS**: на всех создаваемых сокетах выставляется `SO_NOSIGPIPE`, предотвращающий аварийное завершение хост-приложения сигналом `SIGPIPE` при записи в закрытый пиром сокет.
-* **Мобильный `TCP_MAXSEG`**: ограничение `TCP_MAXSEG = 1240` активируется только на `CELLULAR`/`VPN` или тарифицируемых мобильных сетях и никогда не применяется к локальным loopback-соединениям (`127.0.0.1` / `::1`) и широкополосным десктопным каналам.
-* **Логирование без `stderr`**: помимо `stderr` (на не-Android) и Android `logcat`, поддерживается хост-колбэк `SetLogCallback` для вывода логов в GUI-приложениях на Windows, macOS и iOS.
+Особенности платформенного слоя ([src/platform.rs](src/platform.rs), [.cargo/config.toml](.cargo/config.toml)):
+* **Android (`16 KiB` page size + ARMv8 AES)**: в [.cargo/config.toml](.cargo/config.toml) для всех Android-целей задан `--build-id=sha1`, для `aarch64` и `x86_64` — `-Wl,-z,max-page-size=16384`, а для `aarch64` на Unix/Android/Apple включён флаг `--cfg aes_armv8` для аппаратного ускорения AES.
+* **macOS и iOS**: на всех создаваемых сокетах выставляется `SO_NOSIGPIPE`, предотвращающий завершение хост-приложения сигналом `SIGPIPE` при записи в закрытый сокет.
+* **Мобильный `TCP_MAXSEG`**: ограничение MSS применяется только при активной мобильной сети или ручной настройке `SetTcpMss`, и не затрагивает `127.0.0.1` / `::1` и широкополосные каналы.
+* **Windows `SO_EXCLUSIVEADDRUSE`**: при привязке локальных слушателей используется эксклюзивный бинд, гарантирующий детерминированный возврат `MIRRLY_START_ERR_ADDR_IN_USE` (`-3`) при занятом порте.
+* **Логирование**: помимо `stderr` и Android `logcat`, поддерживается хост-колбэк `SetLogCallback` для GUI-приложений без консоли.
 
 ---
 
 ## 3. Протоколы и обработка трафика
 
 ### 3.1. Локальный шлюз `SOCKS5` ([src/socks5.rs](src/socks5.rs))
-1. **Рукопожатие и авторизация**: поддержка `0x00` (без авторизации) и `0x02` (`RFC 1929` Username/Password с хэшированием `SHA-256` и сравнением за константное время).
+1. **Рукопожатие и авторизация**: поддержка `0x00` (без авторизации) и `0x02` (`RFC 1929` Username/Password с хэшированием `SHA-256` и сравнением за константное время без утечки длины/секрета в логи).
 2. **Маршрутизация дата-центров Telegram**:
-   * Автоматическое определение принадлежности IPv4/IPv6-адреса к Telegram (`149.154.160.0/20`, `91.108.4.0/22`, `91.108.8.0/22`, `91.108.12.0/22`, `91.108.16.0/22`, `91.108.20.0/22`, `91.108.56.0/22`, `91.105.192.0/23`, `185.76.151.0/24`, `2001:b28:f23d::/48`, `2001:b28:f23f::/48`, `2001:67c:4e8::/48`).
-   * Каноническая нормализация IPv6-адресов Telegram в целевые IPv4-адреса дата-центров с сохранением явных медиа-узлов (например, `149.154.167.118`, `149.154.167.93` для `DC4 media`).
-3. **Управляемый оптимистичный ответ (`SetSocks5Optimistic`)**:
-   * При `SOCKS5_OPTIMISTIC_RESPONSE == true` (по умолчанию): прокси сразу отправляет `0x05, 0x00`, коалесцирует 64-байтный заголовок `Obfuscated2` и приклеенный первый RPC-пакет из буфера ядра, извлекает `DC` и медиа-флаг и поднимает WebSocket-туннель.
-   * При `SOCKS5_OPTIMISTIC_RESPONSE == false`: прокси сначала получает живой восходящий WebSocket из `Socks5WarmSlot` или устанавливает новое соединение; при отказе аплинка возвращает клиенту `0x05, 0x05` (Connection refused), а при успехе отправляет `0x05, 0x00`, читает 64-байтный `init`, патчит `DC` для Flowseal и запускает двунаправленный мост `bridge_socks5_ws`.
-4. **Сторонние TCP-хосты**: если адрес назначения не принадлежит Telegram (`!is_tg`), трафик идёт напрямую через защищённый `dial_direct_tcp` (`connect_outbound_tcp` + `SetProtectSocketCallback`), поскольку штатный Cloudflare Worker разрешает только IP-подсети и домены Telegram (защита от open-relay, HTTP `403` для сторонних адресов). Прямой незащищённый TCP-фоллбэк к IP-адресам Telegram заблокирован во избежание 10-секундных зависаний на ТСПУ.
+   * Распознавание подсетей IPv4/IPv6 Telegram (`149.154.160.0/20`, `91.108.4.0/22`–`91.108.20.0/22`, `91.108.56.0/22`, `91.105.192.0/23`, `185.76.151.0/24`, `2001:b28:f23d::/48`, `2001:b28:f23f::/48`, `2001:67c:4e8::/48`).
+   * Нормализация IPv6-адресов Telegram в канонические IPv4 дата-центров с учётом политики `SetMediaGatewayMode` (`0` = стандартные узлы, `1` = `149.154.167.220`, `2` = сквозная передача IPv4 медиа-IP).
+3. **Оптимистичный ответ и безопасный медиа-хэндшейк**:
+   * При `SetSocks5Optimistic(1)` шлюз сразу отправляет `0x05, 0x00`, считывает 64-байтный `Obfuscated2` и первый RPC-пакет и подбирает восходящий туннель (с исключением оптимистичного ответа для медиа при `SetSocks5SafeMediaHandshakeEnabled(1)`).
+   * При `SetSocks5Optimistic(0)` ответ `0x05, 0x00` отправляется только после готовности `Socks5WarmSlot` или нового аплинка (при отказе возвращается `0x05, 0x05`).
+4. **Сторонние хосты**: адреса вне подсетей Telegram направляются через защищённый `dial_direct_tcp` (`SetProtectSocketCallback`).
 
 ### 3.2. Локальный шлюз `MTProto` ([src/proxy.rs](src/proxy.rs), [src/faketls.rs](src/faketls.rs))
 1. **Секреты и `GetSecretWithPrefix()`**:
-   * `StartProxy` и `SetSecret` (возвращает `0` при успехе, `-1` при ошибке) принимают чистый 32-символьный hex, `dd<32_hex>` или `ee<32_hex><domain_hex>`. При невалидном секрете (включая некорректный hex-домен в `ee`) или отсутствии секрета при старте `StartProxy` возвращает `-5` без запуска слушателя; для `ee<32_hex>` без доменного суффикса используется `www.google.com` (`7777772e676f6f676c652e636f6d`).
-   * `GetSecretWithPrefix()` динамически проверяет `IsTlsEnabled()`: при `IsTlsEnabled() == 1` возвращает `ee{32_hex}{domain_hex}`, при `0` — `dd{32_hex}` (либо пустую строку, если секрет ещё не задан).
+   * `StartProxy` и `SetSecret` принимают 32-символьный hex, `dd<32_hex>` или `ee<32_hex><domain_hex>`. При невалидном секрете `StartProxy` возвращает `-5`, `SetSecret` возвращает `-1` без затирания предыдущего валидного секрета.
+   * `GetSecretWithPrefix()` возвращает `ee{32_hex}{domain_hex}` при `IsTlsEnabled() == 1` или `dd{32_hex}` при `0`.
 2. **Обработка `FakeTLS` и `Obfuscated2`**:
-   * Если включён TLS и первые 5 байт соответствуют записи TLS Handshake (`0x16 0x03 0x01..0x03`), `faketls.rs` проверяет `ClientHello` по HMAC-SHA256 от 16-байтного ключа, отправляет синтетический `ServerHello + ChangeCipherSpec + ApplicationData` и оборачивает сокет в `FakeTlsStream`.
-   * После снятия `FakeTLS` (или напрямую для `dd`-секрета) дешифруется 64-байтный заголовок `Obfuscated2`, проверяется тег протокола (`0xEFEFEFEF`, `0xEEEEEEEE`, `0xDDDDDDDD`), определяется `dc_id` и признак медиа-потока (`dc < 0` или `|dc| == 4`).
-3. **Шардированный тёплый пул `WsPool`**:
-   * 32 шарда по ключу `(dc, is_media)` с адаптивным размером стендбай-слотов (`SetMtprotoStandbyPerActiveSlot`, `SetPoolSize`) и учётом активных потоков `SOCKS5`.
+   * При наличии TLS-заголовка (`0x16 0x03 0x01..0x03`) `faketls.rs` проверяет `ClientHello` по HMAC-SHA256 и времени, отвечает синтетическим `ServerHello + ChangeCipherSpec + ApplicationData` и снимает внешнюю обёртку `FakeTlsStream`.
+   * Далее дешифруется 64-байтный заголовок `Obfuscated2`, проверяется тег (`0xEFEFEFEF`, `0xEEEEEEEE`, `0xDDDDDDDD`) и извлекаются `dc_id` и флаг медиа.
+3. **Шардированный пул `WsPool`**: 32 шарда по `(dc, is_media)` с адаптивным размером стендбая и приоритетом пользовательских подключений над фоновым прогревом.
 
-### 3.3. Обход DPI: фрагментация `ClientHello` и TLS 1.3 Record Padding ([src/ws.rs](src/ws.rs))
-* **Фрагментация записи `ClientHello` (`TlsClientHelloSplitStream`)**:
-  * При включённом `SetTlsRecordPaddingEnabled(1)` исходящая TLS-запись `ClientHello` (`0x16`) разрезается на две валидные TLS-записи (`RFC 5246 §6.2.1` / `RFC 8446 §5.1`) до передачи в сокет, не нарушая хэш транскрипта `rustls` и PSK-биндеры при возобновлении сессий TLS 1.3 (`0x0029`).
-  * При включённом `SetTlsClientHelloSplitEnabled(1)` для доменов `*.workers.dev` и `*.pages.dev` первая часть отправляется отдельным TCP-сегментом.
-* **TLS 1.3 AEAD Inner Plaintext Padding (`PaddedTls13AeadAlgorithm`)**:
-  * Обёртка над `ring` AEAD в `rustls::crypto::CryptoProvider` добавляет случайный `RFC 8446 §5.4` zero-padding (`16..=255` байт с соблюдением лимита `16384` байт на запись) внутрь зашифрованного `TLSInnerPlaintext`, скрывая характерное распределение длин пакетов `MTProto` и `WebSocket`.
+### 3.3. Восходящий транспорт: `HTTP/2 /api`, `WebSocket` и обход DPI ([src/cf_h2.rs](src/cf_h2.rs), [src/ws.rs](src/ws.rs))
+* **Мультиплексирование `HTTP/2 /api` (`src/cf_h2.rs`)**:
+  * Для медиапотоков поверх Flowseal CDN используется общий пул `H2Lane` (до `16` одновременных запросов на соединение, лимит полезной нагрузки `4 МиБ`, лимит буферизации канала `16 МиБ`, адаптивное сжатие до `1`–`2` потоков и `1` линии на слот при `BatteryQoSLevel >= 1`, idle TTL `55` с).
+  * Идемпотентные RPC до `64 КиБ` поддерживают автоматический повтор (до `3` попыток в пределах `30` с). Домены, не поддерживающие ALPN `h2` или `/api`, кэшируются в `H2_UNSUPPORTED` на `300` с с прозрачным переходом на WebSocket.
+* **Фрагментация `ClientHello` и TLS 1.3 Padding (`src/ws.rs`)**:
+  * Разрезание записи `ClientHello` (`sni_mid`, `byte_2`, `byte_5`, `multisplit`, настраиваемые задержка `delay_ms` и фрагментация TLS-записи `record_fragment` через `SetTlsSplitOptions`).
+  * `PaddedTls13AeadAlgorithm` добавляет `RFC 8446 §5.4` inner plaintext padding (`16..=255` байт в пределах лимита записи `16384` байт).
+  * При `SetWsHttpFallbackEnabled(1)` при блокировке TLS 443 выполняется откат на порт 80 (с обходом H2 в режиме rescue).
+
+### 3.4. Автономный `AutoPilot` и адаптивный `QoS` ([src/autopilot.rs](src/autopilot.rs), [src/config.rs](src/config.rs))
+* **Режимы (`SetAutoPilotMode` / `GetAutoPilotMode`)**:
+  * `0` (`MIRRLY_AUTOPILOT_OFF`): ручное управление всеми параметрами движка.
+  * `1` (`MIRRLY_AUTOPILOT_FULL_AUTO`): полная калибровка маршрута (`StartAutoCalibration`), кэширование профилей на `7` суток (до `32` сетевых ключей в `autopilot-profiles-cache.json` без сохранения эфемерных термальных полей), непрерывный контроль 3 плоскостей (`network_online`, `chats_ok`, `media_ok`) и эскалация при деградации.
+  * `2` (`MIRRLY_AUTOPILOT_EMERGENCY_RESCUE`): аварийное спасение посреди сессии при обрыве чатов/медиа или детектировании `tspu_16kb_detected`.
+* **Единый авторитет (Single Authority)**: в `ApplyEngineSettingsJson` сначала применяется `autopilot_mode`, затем остальные поля; внешняя телеметрия питания (`SetDevicePowerTelemetry`) и автономный неблокирующий опрос `sysfs` на Android/Linux (`maybe_refresh_autonomous_sysfs_telemetry`, троттлинг `5` с при отсутствии свежего отчёта хоста > `30` с) управляют тепловым/батарейным `QoS` (`0` = норма, `1` = умеренное ограничение, `2` = агрессивная экономия и сброс фонового прогрева).
 
 ---
 
@@ -135,39 +150,47 @@
 ```mermaid
 flowchart TD
     subgraph Hosts ["1. Хост-приложения (5 ОС)"]
-        Desktop["Windows / Linux / macOS\n(C / C++ / Rust / C# / Swift)"]
+        Desktop["Windows / Linux / macOS\n(Mirrly Proxy rlib • C/C++/Swift/C# via C-FFI)"]
         Android["Android\n(Mirrly TG Proxy via JNA • MirrlyGram via JNI)"]
         AppleIOS["iOS\n(Swift / NetworkExtension via XCFramework)"]
     end
 
     subgraph Engine ["2. Ядро mirrlyengine (Rust / Tokio)"]
-        FFI["src/lib.rs\n78 C-FFI (mirrlyengine.h) + 33 Android JNI"]
+        FFI["src/lib.rs\n101 C-FFI (mirrlyengine.h) + 65 Android JNI"]
+        AutoPilot["src/autopilot.rs\n3-режимный AutoPilot • 3-Plane Escalation • Кэш профилей"]
         Listeners{"Локальные TCP-слушатели\n127.0.0.1:port"}
         Socks5["src/socks5.rs\nSOCKS5 (RFC 1928/1929) + Socks5WarmSlot"]
         Mtproto["src/proxy.rs + src/faketls.rs + src/crypto.rs\nMTProto Obfuscated2 / FakeTLS + WsPool"]
         Bridge["src/bridge.rs\nДвунаправленный мост + Heartbeat / Drain"]
         Prober["src/prober.rs\nPingHost • PingWorker • ProbeTransportHealth"]
+        Bench["src/bench/* (bench-runner)\nИзолированный бенчмарк + RU Carrier Sim"]
         Control["src/balancer.rs • src/budget.rs • src/recovery.rs\nsrc/node_independence.rs • src/generation_guard.rs\nsrc/network_profile.rs • src/tls_observability.rs"]
-        Transport["src/cfproxy.rs + src/ws.rs + src/platform.rs\nDoH • Happy Eyeballs • TLS 1.3 Padding • ClientHello Split"]
+        Transport["src/cfproxy.rs + src/cf_h2.rs + src/ws.rs + src/platform.rs\nDoH • Happy Eyeballs • H2 /api • TLS Padding & Split"]
 
-        Desktop -->|"C-FFI"| FFI
+        Desktop -->|"C-FFI / rlib"| FFI
         Android -->|"JNA / JNI"| FFI
         AppleIOS -->|"C-FFI"| FFI
 
+        FFI --> AutoPilot
         FFI --> Listeners
         FFI --> Prober
+        FFI --> Bench
+        AutoPilot --> Control
+        AutoPilot --> Transport
         Listeners -->|"SOCKS5"| Socks5
         Listeners -->|"MTProto"| Mtproto
         Socks5 --> Bridge
         Mtproto --> Bridge
+        Socks5 --> Transport
+        Mtproto --> Transport
         Bridge --> Control
         Prober --> Transport
         Control --> Transport
     end
 
     subgraph Upstream ["3. Восходящие шлюзы"]
-        Flowseal["Cloudflare Anycast CDN\n(FLOWSEAL_OPEN_BASES: kws1..kws5)"]
-        CFWorker["Cloudflare Worker WSS\n(/apiws)"]
+        Flowseal["Cloudflare Anycast CDN\n(Flowseal kws1..kws5: WSS / H2 /api)"]
+        CFWorker["Cloudflare Worker\n(WSS /apiws)"]
         Transport --> Flowseal
         Transport --> CFWorker
     end
@@ -176,28 +199,31 @@ flowchart TD
     CFWorker --> TelegramDC
 ```
 
-### Назначение каждого модуля в `src/`
+### Модули в `src/`
 
 | Файл | Назначение |
 | :--- | :--- |
-| [src/lib.rs](src/lib.rs) | Точка входа `C-FFI` (`78` функций) и Android `JNI` (`33` функции), управление Tokio runtime, жизненный цикл слушателей `MTProto` и `SOCKS5`, коды ошибок бинда (`0`, `-1`, `-3`, `-4`, `-5`), `GetLastStartError` и колбэк `SetProtectSocketCallback`. |
-| [src/config.rs](src/config.rs) | Глобальные атомарные настройки (`TCP_NODELAY`, `SOCKS5_OPTIMISTIC_RESPONSE`, `SOCKS5_UPLINK_MODE`, `DIAL_THROTTLING_ENABLED`), парсинг секретов и хранение `FAKETLS_DOMAIN`, расчёт бюджетов пула (`TransportPoolStatus`) и границ сокет-буферов (`32 КиБ .. 8 МиБ`). |
-| [src/platform.rs](src/platform.rs) | Платформенная абстракция для `Android`, `Linux`, `Windows`, `macOS`, `iOS`: логирование (`SetLogCallback`, `logcat`, `stderr`), `SO_NOSIGPIPE` на Apple ОС, условный мобильный `TCP_MAXSEG = 1240`, привязка локальных слушателей `bind_local_tcp`. |
-| [src/socks5.rs](src/socks5.rs) | Сервер `SOCKS5` (`RFC 1928`/`1929`), таблица подсетей и канонических IP дата-центров Telegram, оптимистичный и не-оптимистичный режимы ответа, тёплый пул `Socks5WarmSlot`, защищённый пасстру для не-Telegram хостов. |
-| [src/proxy.rs](src/proxy.rs) | Сервер `MTProto`, демультиплексирование `FakeTLS` и `Obfuscated2`, шардированный пул `WsPool`, фоновое пополнение стендбай-соединений и статистика `MtprotoWarmPoolStatus`. |
-| [src/faketls.rs](src/faketls.rs) | Проверка `FakeTLS ClientHello` (HMAC-SHA256, проверка времени и `session_id`), генерация `ServerHello` и обёртка `FakeTlsStream` поверх TCP-сокета. |
-| [src/crypto.rs](src/crypto.rs) | Потоковый шифр `AES-256-CTR` (`TrackedStream` со снимком состояния для ретраев до получения ответа) и `MsgSplitter` для разделения склеенных MTProto-фреймов. |
-| [src/ws.rs](src/ws.rs) | Клиент `WebSocket` (`RFC 6455`), конфигурации `rustls` (`chrome`, `firefox`, `safari`, `relay`), `PaddedTls13AeadAlgorithm` (TLS 1.3 record padding), `TlsClientHelloSplitStream`, настройка сокетов (`TCP_NODELAY`, keep-alive, буферы ОС, `protect_socket_fd`) и пинг/понг heartbeat (`15..=120` с). |
-| [src/cfproxy.rs](src/cfproxy.rs) | Работа с Anycast CDN (`FLOWSEAL_OPEN_BASES`) и Cloudflare Worker, `DoH`-резолвер (`resolve_dual_stack_ips`), чередование IPv6/IPv4, `Happy Eyeballs` и карантин `HTTP 429` с разделением пространств имён `MTProto` и `SOCKS5`. |
-| [src/bridge.rs](src/bridge.rs) | Двунаправленный насос данных между локальным клиентом и `RawWebSocket`, контроль полузакрытия (`half-close`), дренаж буферов и детектор blackhole по дедлайну `Pong`. |
-| [src/balancer.rs](src/balancer.rs) | Пер-DC `(dc_id, is_media)` EWMA-скоринг доменов с бонусом за подтверждённый входящий трафик (`USEFUL_SUCCESS_BONUS_MS`), гистерезисом стабильности и сводкой `BalancerHealthSummary`. |
-| [src/budget.rs](src/budget.rs) | Семафор бюджета одновременных исходящих подключений (`DialBudget`, приоритет пользовательских запросов над фоновым прогревом) и `Singleflight`-дедупликация DNS-запросов. |
-| [src/recovery.rs](src/recovery.rs) | Многоуровневая эскалация восстановления при сбоях (понижение IP-пути -> ротация домена -> сброс DoH-кэша -> глобальный ресет сокетов) и быстрое отключение сломанного IPv6. |
-| [src/node_independence.rs](src/node_independence.rs) | Отслеживание независимости маршрутов по `ASN`, префиксам `/24` (IPv4) и `/48` (IPv6) и дата-центрам `CF-RAY` для выбора некоррелированных кандидатов при гонке подключений. |
-| [src/network_profile.rs](src/network_profile.rs) | Хранение и JSON-сериализация `NetworkProfile`, фильтрация семейств IP-адресов (`filter_ip_family`) и трекер `UsefulRxSliTracker`. |
-| [src/generation_guard.rs](src/generation_guard.rs) | Атомарные счётчики поколений сети (`NETWORK_GENERATION`) и конфигурации (`CONFIG_GENERATION`) для отсечения устаревших фоновых задач. |
-| [src/tls_observability.rs](src/tls_observability.rs) | Сбор метрик TLS-рукопожатий по хостам и поколениям сети (доля возобновлённых сессий, минимальное/среднее/максимальное время, ошибки). |
-| [src/prober.rs](src/prober.rs) | Кроссплатформенная диагностика доступности: TCP-пинг (`PingHost`), HTTP/HTTPS-проверка воркера (`PingWorker` с детектом `HTTP 429`) и проверка здоровья транспорта (`ProbeTransportHealth`). |
+| [src/lib.rs](src/lib.rs) | Точка входа `101` функции `C-FFI` и `65` функций Android `JNI`, управление Tokio runtime, жизненный цикл слушателей `MTProto` и `SOCKS5`, единая схема и применение настроек (`GetEngineSettingsSchemaJson` / `GetEngineSettingsJson` / `ApplyEngineSettingsJson`), `GetStatsJson`, колбэк `SetProtectSocketCallback`. |
+| [src/autopilot.rs](src/autopilot.rs) | Автономный 3-режимный `AutoPilot` (`off` / `full_auto` / `emergency_rescue`), 3-плоскостной мониторинг и эскалация, VPN-безопасное переключение маршрутов, экстренное спасение и дисковый кэш профилей `autopilot-profiles-cache.json`. |
+| [src/cf_h2.rs](src/cf_h2.rs) | Транспорт `HTTP/2 POST /api` (TLS ALPN `h2`) для Flowseal-медиапотоков: пул `H2Lane`, ограничение одновременных запросов и памяти, повтор идемпотентных RPC, кэш `H2_UNSUPPORTED` и откат на WebSocket. |
+| [src/config.rs](src/config.rs) | Атомарные настройки (`TCP_NODELAY`, `TCP_MSS`, режимы DoH и TLS split, `SOCKS5_OPTIMISTIC_RESPONSE`, `ZOMBIE_POOL_MAX_AGE_SECS`), парсинг секретов, бюджеты пула, тепловой `BatteryQoSLevel` (`0..=2`) и неблокирующее чтение `sysfs`. |
+| [src/platform.rs](src/platform.rs) | Платформенный адаптер для `Android`, `Linux`, `Windows`, `macOS`, `iOS`: логирование (`SetLogCallback`, `logcat`, `stderr`), `SO_NOSIGPIPE` на Apple ОС, `SO_EXCLUSIVEADDRUSE` на Windows, мобильный `TCP_MAXSEG`. |
+| [src/socks5.rs](src/socks5.rs) | Сервер `SOCKS5` (`RFC 1928`/`1929`), таблица подсетей и канонических IP дата-центров Telegram, оптимистичный и безопасный режимы хэндшейка, тёплый пул `Socks5WarmSlot`, защищённый прямой TCP-пасстру. |
+| [src/proxy.rs](src/proxy.rs) | Сервер `MTProto`, демультиплексирование `FakeTLS` и `Obfuscated2`, шардированный пул `WsPool`, фоновый прогрев и статистика `MtprotoWarmPoolStatus`. |
+| [src/faketls.rs](src/faketls.rs) | Проверка `FakeTLS ClientHello` (HMAC-SHA256, проверка времени и `session_id`), синтетический `ServerHello` и обёртка `FakeTlsStream`. |
+| [src/crypto.rs](src/crypto.rs) | Потоковый шифр `AES-256-CTR` (`TrackedStream` со снимком состояния для ретраев) и `MsgSplitter` для разделения склеенных MTProto-фреймов. |
+| [src/ws.rs](src/ws.rs) | Клиент `WebSocket` (`RFC 6455`), TLS-профили `rustls` (`chrome`, `firefox`, `safari`, `ios`, `randomized`), `PaddedTls13AeadAlgorithm`, `TlsClientHelloSplitStream` (разрезание и задержка сплита), heartbeat (`15..=120` с). |
+| [src/cfproxy.rs](src/cfproxy.rs) | Работа с Flowseal Anycast CDN и Cloudflare Worker, `DoH`-резолвер (`auto`, `yandex`, `adguard`, `cloudflare_clean`, `comss`, `system_only`), чередование IPv6/IPv4, `Happy Eyeballs` и карантин `HTTP 429`. |
+| [src/bridge.rs](src/bridge.rs) | Двунаправленный насос между локальным клиентом и восходящим транспортом, контроль `half-close`, дренаж буферов и детектор blackhole по дедлайну `Pong`. |
+| [src/balancer.rs](src/balancer.rs) | Пер-DC `(dc_id, is_media)` EWMA-скоринг доменов с гистерезисом стабильности и сводкой `BalancerHealthSummary`. |
+| [src/budget.rs](src/budget.rs) | Семафор бюджета одновременных исходящих подключений (`DialBudget`) и `Singleflight`-дедупликация DNS-запросов. |
+| [src/recovery.rs](src/recovery.rs) | Многоуровневая эскалация восстановления (понижение IP-пути -> ротация домена -> сброс DoH-кэша -> ресет сокетов) и быстрое отключение битого IPv6. |
+| [src/node_independence.rs](src/node_independence.rs) | Отслеживание независимости маршрутов по `ASN`, префиксам `/24` и `/48` и дата-центрам `CF-RAY`. |
+| [src/network_profile.rs](src/network_profile.rs) | Профиль сети `NetworkProfile` (`transport`, `MTU`, `power_mode`, `ip_family_preference`, `happy_eyeballs_delay_ms`, `websocket_keep_alive_seconds`) и `UsefulRxSliTracker`. |
+| [src/generation_guard.rs](src/generation_guard.rs) | Атомарные счётчики поколений сети (`NETWORK_GENERATION`) и конфигурации (`CONFIG_GENERATION`) для отсечения устаревших задач. |
+| [src/tls_observability.rs](src/tls_observability.rs) | Метрики TLS-рукопожатий (доля возобновлённых сессий, минимальное/среднее/максимальное время, ошибки). |
+| [src/prober.rs](src/prober.rs) | Нативные проберы: TCP-пинг (`PingHost`), проверка воркера (`PingWorker`) и проверка транспорта (`ProbeTransportHealth`). |
+| [src/bench/](src/bench/mod.rs) и [src/bin/mirrlybench.rs](src/bin/mirrlybench.rs) | Изолированный бенчмарк-стенд (фича `bench-runner`), симулятор операторов РФ (`carrier_sim.rs`), тест энерговыживаемости (`energy_survival.rs`), внешний драйвер бинарников (`external_engine.rs`, `bin_harness.rs`) и CLI `mirrlybench` (фича `bench-cli`). |
 
 ---
 
@@ -205,64 +231,89 @@ flowchart TD
 
 Заголовок [include/mirrlyengine.h](include/mirrlyengine.h) совместим с `C99`, `C++`, `Swift` ([include/module.modulemap](include/module.modulemap)), `JNA`, `C# P/Invoke` и `Go cgo`. Все функции, возвращающие `char*`, выделяют строку в куче; вызывающая сторона обязана освободить её вызовом `FreeString(char*)`.
 
-### 5.1. Полная таблица C-FFI (`78` функций)
+### 5.1. Полная таблица C-FFI (`101` функция)
 
-| Категория | Сигнатура / Функции | Описание и коды возврата |
+| Категория | Сигнатуры / Функции | Описание и коды возврата |
 | :--- | :--- | :--- |
-| **Запуск и остановка** | `StartProxy(host, port, dc_ips, secret, verbose)`<br/>`StartSocks5Proxy(host, port, verbose)`<br/>`StopProxy()`, `StopMtprotoProxy()`, `StopSocks5Proxy()`<br/>`GetMtprotoListenPort()`, `GetSocks5ListenPort()`<br/>`GetLastStartError()` | Поддерживают `port = 0` (эфемерный порт ОС). Коды возврата старта: `0` (`MIRRLY_START_OK`), `-3` (`MIRRLY_START_ERR_ADDR_IN_USE`), `-4` (`MIRRLY_START_ERR_PERMISSION_DENIED`), `-5` (`MIRRLY_START_ERR_OTHER`), `-1` (`MIRRLY_START_ERR_GENERAL`). `GetLastStartError()` возвращает текст ошибки ОС последнего неудачного бинда (или `""` после успешного старта). |
-| **Рантайм, логи и защита сокетов** | `SetRuntimeWorkerThreads(threads)`<br/>`SetLogCallback(callback, user_data)`<br/>`SetProtectSocketCallback(callback)` | `SetRuntimeWorkerThreads(1..16)` задаёт число потоков Tokio до первого старта (возвращает число потоков или `-1`, если рантайм уже создан). `SetProtectSocketCallback` регистрирует колбэк `int (*)(int fd)` (вызывается на Unix/Android перед `connect()`, например для `VpnService.protect(fd)`; при возврате `0` соединение прерывается). |
-| **Сетевые события и питание** | `ResetNetworkSockets()`<br/>`EmergencyKillAllSockets()`<br/>`SuspendNetworkSockets()`<br/>`WarmupWsPool()`<br/>`OnScreenWakeup()`<br/>`SetScreenState(screen_on, power_save_mode)` | Мягкий или экстренный сброс активных сессий, приостановка при уходе в фон, принудительный прогрев `WsPool`, передача состояния экрана/энергосбережения и восстановление после пробуждения. |
-| **Профиль и поколение сети** | `SetNetworkProfile(is_mobile)`<br/>`SetNetworkProfileJson(json)`<br/>`GetNetworkProfileJson()`<br/>`SetNetworkGeneration(generation)`<br/>`SetIpv6OnlyNetwork(is_ipv6_only)`<br/>`SetDialThrottlingEnabled(enabled)`<br/>`IsDialThrottlingEnabled()` | Применение JSON-профиля сети (`transport`, `mtu`, `power_mode`, `ip_family_preference`, `happy_eyeballs_delay_ms`, `websocket_keep_alive_seconds` в диапазоне `15..=120`), смена поколения сети и управление троттлингом исходящих подключений. |
-| **Пул соединений и буферы ОС** | `SetMtprotoStandbyPerActiveSlot(size)`<br/>`SetPoolSize(size)`<br/>`SetSocketBufferSizes(recv_size, send_size)`<br/>`SetMaxSocketBufferCeiling(ceiling)`<br/>`GetSocketBufferStatusJson()`<br/>`GetLastOsSocketBufferSizes(&recv_out, &send_out)`<br/>`SetTcpNoDelay(enabled)` | Настройка глубины стендбай-пула (`1..=8` на слот или legacy `1..=32`), размера буферов `SO_RCVBUF`/`SO_SNDBUF` (`32 КиБ .. ceiling`, потолок по умолчанию `2 МиБ`, расширяемый до `8 МиБ`), чтение фактически применённых ядром ОС значений и управление `TCP_NODELAY` (по умолчанию `false` = алгоритм Нагла включён). |
-| **Cloudflare, TLS и секреты** | `SetCfProxyCacheDir(cache_dir)`<br/>`SetCfProxyConfig(enabled, user_domain)`<br/>`PromoteCfproxyDomainForDc(dc_id, is_media, domain)`<br/>`SetFlowsealPerDcEnabled(enabled)`, `IsFlowsealPerDcEnabled()`<br/>`SetFlowsealDcDomain(dc_id, is_media, domain)`<br/>`SetFlowsealDcDomainsJson(json)`, `ClearFlowsealDcDomains()`, `GetFlowsealDcConfigJson()`<br/>`SetTlsEnabled(enabled)`, `IsTlsEnabled()`<br/>`SetTlsRecordPaddingEnabled(enabled)`, `IsTlsRecordPaddingEnabled()`<br/>`SetTlsClientHelloSplitEnabled(enabled)`, `IsTlsClientHelloSplitEnabled()`<br/>`SetTlsFingerprintProfile(profile)`, `GetTlsFingerprintProfile()`<br/>`SetSecret(secret)`<br/>`GetSecretWithPrefix()` | Настройка домена Cloudflare Worker или Anycast CDN, изоляция и ручное закрепление доменов Flowseal по `DC`, включение внешнего TLS, TLS 1.3 record padding + фрагментации записи `ClientHello`, TCP-сплита для `workers.dev`/`pages.dev`, выбор профиля отпечатка TLS (`chrome`, `chrome124`, `firefox`, `safari`, `ios`, `randomized`). `SetSecret` возвращает `0` при валидном секрете и `-1` при ошибке; `GetSecretWithPrefix()` возвращает `ee{32_hex}{domain_hex}` при включённом TLS, `dd{32_hex}` при выключенном или `""`, если секрет не задан. |
-| **Media Rescue и Anti-Block** | `SetTlsSplitAllDomainsEnabled(enabled)`, `IsTlsSplitAllDomainsEnabled()`<br/>`SetWsHttpFallbackEnabled(enabled)`, `IsWsHttpFallbackEnabled()`<br/>`SetMediaGatewayMode(mode)`, `GetMediaGatewayMode()`<br/>`SetSocks5SafeMediaHandshakeEnabled(enabled)`, `IsSocks5SafeMediaHandshakeEnabled()`<br/>`SetMediaCdnStripeEnabled(enabled)`, `IsMediaCdnStripeEnabled()` | Фрагментация SNI для всех доменов, откат на порт `80` WS при блокировке TLS `443`, политика медиа-IP в Worker (`0`/`1`/`2`), безопасный не-оптимистичный хэндшейк SOCKS5 для медиа и полосовое распределение загрузок по доменам CDN. |
-| **Настройки `SOCKS5`** | `SetSocks5Auth(username, password)`<br/>`SetSocks5Optimistic(enabled)`, `IsSocks5Optimistic()`<br/>`SetSocks5UplinkMode(mode)`, `GetSocks5UplinkMode()` | Установка логина/пароля `RFC 1929`, переключение оптимистичного раннего ответа `0x05, 0x00` (`1` = сразу, `0` = после готовности восходящего WebSocket) и выбор аплинка (`0 = MIRRLY_SOCKS5_UPLINK_WORKER`, `1 = MIRRLY_SOCKS5_UPLINK_FLOWSEAL`). |
-| **Телеметрия и освобождение памяти** | `GetStats()`, `GetStatsJson()`<br/>`GetUsefulRxSliJson()`<br/>`GetTransportPoolStatusJson()`<br/>`GetWarmPoolStatusJson()`<br/>`GetDomainBalancerStatusJson()`<br/>`GetDialBudgetStatsJson()`<br/>`GetNodeIndependenceStatusJson()`<br/>`GetTlsObservabilityStatusJson()`<br/>`FreeString(ptr)` | Снятие сводной и детальной JSON-телеметрии по трафику, SLI, состоянию `WsPool`, скорингу доменов по дата-центрам, бюджету подключений, разнообразию узлов и TLS-сессиям. |
-| **Сетевая диагностика (Проберы)** | `PingHost(host, port, timeout_ms)`<br/>`PingWorker(domain, timeout_ms)`<br/>`ProbeTransportHealth(mode, domain, timeout_ms)` | `PingHost` замеряет TCP RTT (`{"success":bool,"rtt_ms":int}`). `PingWorker` выполняет HTTP/HTTPS-запрос к воркеру (`{"status":"ONLINE"\|"RATE_LIMITED_429"\|"OFFLINE","rtt_ms":int,"http_code":int}`). `ProbeTransportHealth` проверяет маршрут по режиму (`0`/`2` = Worker, `1` = Flowseal CDN, `3` = Telegram DC2 `149.154.167.51:443`). |
+| **Запуск, остановка и порты** | `StartProxy(host, port, dc_ips, secret, verbose)`<br/>`StartSocks5Proxy(host, port, verbose)`<br/>`StopProxy()`, `StopMtprotoProxy()`, `StopSocks5Proxy()`<br/>`GetMtprotoListenPort()`, `GetSocks5ListenPort()`<br/>`GetLastStartError()` | Поддержка `port = 0` (эфемерный порт ОС). Коды старта: `0` (`MIRRLY_START_OK`), `-1` (`GENERAL`), `-3` (`ADDR_IN_USE`), `-4` (`PERMISSION_DENIED`), `-5` (`OTHER`). `GetLastStartError()` возвращает текст ошибки ОС последнего неудачного бинда. |
+| **Рантайм, логи и защита сокетов** | `SetRuntimeWorkerThreads(threads)`<br/>`SetLogCallback(callback, user_data)`<br/>`SetProtectSocketCallback(callback)` | `SetRuntimeWorkerThreads(1..16)` задаёт потоки Tokio до первого старта (`-1`, если рантайм уже создан). `SetProtectSocketCallback` регистрирует `int (*)(int fd)` (вызывается перед `connect()`, например `VpnService.protect(fd)`). |
+| **Сетевые события и питание** | `ResetNetworkSockets()`, `EmergencyKillAllSockets()`<br/>`SuspendNetworkSockets()`, `WarmupWsPool()`<br/>`OnScreenWakeup()`, `SetScreenState(screen_on, power_save_mode)`<br/>`SetBatteryQoSLevel(level)`, `GetBatteryQoSLevel()`<br/>`SetDevicePowerTelemetry(thermal_status, temp_tenths_c, current_ma, heat_rate_tenths_per_min, is_charging)` | Сброс/приостановка сокетов, прогрев пула, сигналы экрана и энергосбережения, явное управление или телеметрия теплового/батарейного QoS (`0`/`1`/`2`). |
+| **Профиль и поколение сети** | `SetNetworkProfile(is_mobile)`<br/>`SetNetworkProfileJson(json)`, `GetNetworkProfileJson()`<br/>`SetNetworkGeneration(generation)`<br/>`SetIpv6OnlyNetwork(is_ipv6_only)`<br/>`SetDialThrottlingEnabled(enabled)`, `IsDialThrottlingEnabled()` | Применение JSON-профиля сети (`transport`, `mtu`, `power_mode`, `ip_family_preference`, `happy_eyeballs_delay_ms`, `websocket_keep_alive_seconds` `15..=120`), смена поколения сети и троттлинг подключений. |
+| **Пул, MSS и буферы ОС** | `SetMtprotoStandbyPerActiveSlot(size)`, `SetPoolSize(size)`<br/>`SetZombiePoolMaxAgeSecs(secs)`<br/>`SetSocketBufferSizes(recv_size, send_size)`<br/>`SetMaxSocketBufferCeiling(ceiling)`<br/>`GetSocketBufferStatusJson()`<br/>`GetLastOsSocketBufferSizes(&recv_out, &send_out)`<br/>`SetTcpNoDelay(enabled)`<br/>`SetTcpMss(mss_bytes)`, `GetTcpMss()` | Настройка стендбай-пула, максимального возраста неактивных соединений пула, размеров буферов `SO_RCVBUF`/`SO_SNDBUF` (потолок до `8 МиБ`), `TCP_NODELAY` и принудительного ограничения `TCP_MAXSEG`. |
+| **Cloudflare, DoH, TLS и секреты** | `SetCfProxyCacheDir(cache_dir)`<br/>`SetCfProxyConfig(enabled, user_domain)`<br/>`PromoteCfproxyDomainForDc(dc_id, is_media, domain)`<br/>`SetFlowsealPerDcEnabled(enabled)`, `IsFlowsealPerDcEnabled()`<br/>`SetFlowsealDcDomain(dc_id, is_media, domain)`<br/>`SetFlowsealDcDomainsJson(json)`, `ClearFlowsealDcDomains()`, `GetFlowsealDcConfigJson()`<br/>`SetDohMode(mode)`, `GetDohMode()`<br/>`SetTlsEnabled(enabled)`, `IsTlsEnabled()`<br/>`SetTlsRecordPaddingEnabled(enabled)`, `IsTlsRecordPaddingEnabled()`<br/>`SetTlsClientHelloSplitEnabled(enabled)`, `IsTlsClientHelloSplitEnabled()`<br/>`SetTlsSplitOptions(mode, delay_ms, record_fragment)`<br/>`SetTlsFingerprintProfile(profile)`, `GetTlsFingerprintProfile()`<br/>`SetSecret(secret)`, `GetSecretWithPrefix()` | Выбор DoH (`auto`, `system_only`, `yandex`, `adguard`, `cloudflare_clean`, `comss`), управление Worker/Flowseal per-DC маршрутами, параметрами разрезания `ClientHello` (`sni_mid`, `byte_2`, `byte_5`, `multisplit`, задержка, record fragment), TLS 1.3 padding, профилем отпечатка и секретами (`0` успех, `-1` ошибка). |
+| **Media Rescue и Anti-Block** | `SetTlsSplitAllDomainsEnabled(enabled)`, `IsTlsSplitAllDomainsEnabled()`<br/>`SetWsHttpFallbackEnabled(enabled)`, `IsWsHttpFallbackEnabled()`<br/>`SetMediaGatewayMode(mode)`, `GetMediaGatewayMode()`<br/>`SetSocks5SafeMediaHandshakeEnabled(enabled)`, `IsSocks5SafeMediaHandshakeEnabled()`<br/>`SetMediaCdnStripeEnabled(enabled)`, `IsMediaCdnStripeEnabled()` | Сплит SNI на всех доменах, откат на HTTP 80 WS, политика медиа-IP Worker (`0`/`1`/`2`), безопасный хэндшейк медиа в SOCKS5 и полосовое распределение загрузок по здоровым CDN-доменам. |
+| **Настройки `SOCKS5`** | `SetSocks5Auth(username, password)`<br/>`SetSocks5Optimistic(enabled)`, `IsSocks5Optimistic()`<br/>`SetSocks5UplinkMode(mode)`, `GetSocks5UplinkMode()` | Учётные данные `RFC 1929`, переключение оптимистичного `0x05, 0x00` и выбор аплинка (`0` = Worker, `1` = Flowseal). |
+| **`AutoPilot` и единый JSON-контракт настроек** | `SetAutoPilotEnabled(enabled)`, `IsAutoPilotEnabled()`<br/>`SetAutoPilotMode(mode)`, `GetAutoPilotMode()`<br/>`StartAutoCalibration(network_key, local_mode, force_recalibrate, timeout_ms)`<br/>`CancelAutoCalibration()`, `GetAutoCalibrationStatusJson()`, `ResetAutoCalibrationCache()`<br/>`GetEngineSettingsSchemaJson()`, `GetEngineSettingsJson()`, `ApplyEngineSettingsJson(json)` | Режимы `0` (`OFF`), `1` (`FULL_AUTO`), `2` (`EMERGENCY_RESCUE`), запуск/отмена калибровки, сброс кэша профилей и инспекция/применение всех `33` настроек движка единым JSON-объектом (возвращает число применённых ключей или `-1` при ошибке). |
+| **Телеметрия и память** | `GetStats()`, `GetStatsJson()`, `GetUsefulRxSliJson()`<br/>`GetTransportPoolStatusJson()`, `GetWarmPoolStatusJson()`<br/>`GetDomainBalancerStatusJson()`, `GetDialBudgetStatsJson()`<br/>`GetNodeIndependenceStatusJson()`, `GetTlsObservabilityStatusJson()`<br/>`FreeString(ptr)` | Детальная JSON-телеметрия по трафику, SLI, состоянию пулов, скорингу DC, бюджету диалов, независимости узлов, TLS и 3-плоскостному состоянию `AutoPilot`. |
+| **Проберы и встроенный бенчмарк** | `PingHost(host, port, timeout_ms)`<br/>`PingWorker(domain, timeout_ms)`<br/>`ProbeTransportHealth(mode, domain, timeout_ms)`<br/>`StartEngineBenchmark(config_json)`<br/>`GetEngineBenchmarkStatusJson()`, `StopEngineBenchmark()` | Замер TCP RTT, проверка Worker (`ONLINE`/`RATE_LIMITED_429`/`OFFLINE`), проверка маршрутов `0..=3` и запуск/опрос/остановка изолированного бенчмарка внутри процесса. |
 
-### 5.2. Android JNI-мост (`33` функции `MirrlyEngineController`)
+### 5.2. Android JNI-мост (`65` функций `MirrlyEngineController`)
 
-При сборке под `target_os = "android"` или с фичей `--features jni` экспортируются методы для класса `org.telegram.messenger.mirrly.MirrlyEngineController`:
-* `nativeStartSocks5(ip, port)` -> `null` при успехе, `"PORT_BUSY"` при коде `-3` (`ADDR_IN_USE`), иначе `"BIND_FAILED"`
-* `nativeStartMtproto(ip, port, secret, upstream)` -> `null` при успехе, `"PORT_BUSY"` при коде `-3`, иначе `"BIND_FAILED"`
-* `nativeStopProxy()` / `nativeSoftReconnect()`
-* `nativeGetStatsJson()`
-* `nativeGenerateSecret(domain)` / `nativeSetSecret(secret)` (`0` при успехе, `-1` при ошибке)
-* `nativeOnNetworkStateChanged(isConnected, isWifi, isCellular)` / `nativeOnScreenWake()` / `nativeOnScreenStateChanged(screenOn, powerSave)` / `nativeSetVerboseLogging(enabled)`
-* `nativeSetCfProxyConfig(domain, secret)`
-* `nativeSetTlsEnabled(enabled)` / `nativeIsTlsEnabled()` / `nativeSetTlsClientHelloSplit(enabled)`
-* `nativeSetTlsFingerprintProfile(profile)` (`0` при успехе, `-1` при некорректном/неподдерживаемом профиле)
-* `nativeResetNetworkSockets()`
-* Flowseal per-DC и Media Rescue: `nativeSetFlowsealPerDcEnabled`, `nativeIsFlowsealPerDcEnabled`, `nativeSetFlowsealDcDomain`, `nativeSetFlowsealDcDomainsJson`, `nativeClearFlowsealDcDomains`, `nativeGetFlowsealDcConfigJson`, `nativeSetTlsSplitAllDomainsEnabled`, `nativeIsTlsSplitAllDomainsEnabled`, `nativeSetWsHttpFallbackEnabled`, `nativeIsWsHttpFallbackEnabled`, `nativeSetMediaGatewayMode`, `nativeGetMediaGatewayMode`, `nativeSetSocks5SafeMediaHandshakeEnabled`, `nativeIsSocks5SafeMediaHandshakeEnabled`, `nativeSetMediaCdnStripeEnabled`, `nativeIsMediaCdnStripeEnabled`
+При сборке под `target_os = "android"` или с `--features jni` экспортируются методы класса `org.telegram.messenger.mirrly.MirrlyEngineController`:
+* **Жизненный цикл и секреты**: `nativeStartSocks5`, `nativeStartMtproto`, `nativeStopProxy`, `nativeStopSocks5`, `nativeStopMtproto`, `nativeSoftReconnect`, `nativeGetStatsJson`, `nativeGenerateSecret`, `nativeSetSecret`, `nativeSetVerboseLogging`, `nativeSetRuntimeWorkerThreads`.
+* **Сеть, питание и сокеты**: `nativeOnNetworkStateChanged`, `nativeOnScreenWake`, `nativeOnScreenStateChanged`, `nativeResetNetworkSockets`, `nativeSetPoolSize`, `nativeSetZombiePoolMaxAgeSecs`, `nativeSetSocketBufferSizes`, `nativeSetMaxSocketBufferCeiling`, `nativeSetTcpNoDelay`, `nativeSetTcpMss`, `nativeSetDialThrottlingEnabled`, `nativeSetBatteryQoSLevel`, `nativeSetDevicePowerTelemetry`.
+* **TLS, DoH, SOCKS5 и Flowseal**: `nativeSetCfProxyCacheDir`, `nativeSetCfProxyConfig`, `nativeSetDohMode`, `nativeSetTlsEnabled`, `nativeIsTlsEnabled`, `nativeSetTlsClientHelloSplit`, `nativeSetTlsSplitOptions`, `nativeSetTlsRecordPaddingEnabled`, `nativeSetTlsFingerprintProfile`, `nativeSetFlowsealPerDcEnabled`, `nativeIsFlowsealPerDcEnabled`, `nativeSetFlowsealDcDomain`, `nativeSetFlowsealDcDomainsJson`, `nativeClearFlowsealDcDomains`, `nativeGetFlowsealDcConfigJson`, `nativeSetSocks5Optimistic`, `nativeSetSocks5UplinkMode`.
+* **Media Rescue**: `nativeSetTlsSplitAllDomainsEnabled`, `nativeIsTlsSplitAllDomainsEnabled`, `nativeSetWsHttpFallbackEnabled`, `nativeIsWsHttpFallbackEnabled`, `nativeSetMediaGatewayMode`, `nativeGetMediaGatewayMode`, `nativeSetSocks5SafeMediaHandshakeEnabled`, `nativeIsSocks5SafeMediaHandshakeEnabled`, `nativeSetMediaCdnStripeEnabled`, `nativeIsMediaCdnStripeEnabled`.
+* **AutoPilot, Settings ABI и Benchmark**: `nativeSetAutoPilotEnabled`, `nativeIsAutoPilotEnabled`, `nativeSetAutoPilotMode`, `nativeGetAutoPilotMode`, `nativeGetEngineSettingsSchemaJson`, `nativeGetEngineSettingsJson`, `nativeApplyEngineSettingsJson`, `nativeStartAutoCalibration`, `nativeCancelAutoCalibration`, `nativeGetAutoCalibrationStatusJson`, `nativeResetAutoCalibrationCache`, `nativeStartBenchmark`, `nativeGetBenchmarkStatusJson`, `nativeStopBenchmark`.
 
 ---
 
-## 6. Структура репозитория, сборка и тестирование
+## 6. Изолированный бенчмарк и симулятор мобильных сетей (`mirrlybench`)
+
+Модуль `src/bench/` (включается фичей `bench-runner`) позволяет запускать диагностику внутри клиентского приложения через `StartEngineBenchmark` либо как отдельный CLI-инструмент `mirrlybench` (`--features bench-cli`). Внутренние прогоны полностью изолированы от глобального `STATS` и рабочих слушателей движка.
+
+### Режимы CLI `mirrlybench`
+* **Синтетические и энерготесты**: `quick`, `ab_compare`, `energy_soak`, `energy_survival` (проверка 4 доменов Flowseal, переходов Screen OFF/ON и уровней QoS `0`/`1`/`2`), `proxy_thermal_audit`, `gauntlet`, `offline_battery`, `full`.
+* **Симулятор мобильных сетей РФ (`src/bench/carrier_sim.rs`)**:
+  * Режимы `ru_carriers` (локальный симулятор) и `ru_carriers_live` (через живую сеть) моделируют 6 профилей: `ru_mts` (IPv6-first + 464XLAT, CF v6 blackhole, 16 КБ ТСПУ throttle, SNI RST), `ru_megafon` (агрессивный CGNAT 18 с, PMTUD MTU 1300, bufferbloat), `ru_yota`, `ru_beeline`, `ru_t2`, `ru_metro_edge`.
+  * Флаг `--carrier-relay <profile>` запускает локальный релей на `127.0.0.1` поверх Wi-Fi к выбранному `--upstream` (по умолчанию `cloudflare.com:443`) с инъекцией потерь, дросселирования и сбросов.
+* **Чёрноящичный драйвер бинарников и движков (`--bin`, `--bin-a` / `--bin-b`, `--engine`)**:
+  * Запуск и A/B-сравнение скомпилированных `.dll` / `.so` / `.dylib` или сторонних прокси (`mirrly-so:<path>`, `tg-ws-proxy:<path>`, `mtg:<path>`, `telemt:<path>`, `cmd:"..."`, `attach:<host:port>`) в изолированном дочернем процессе.
+  * Поддержка протоколов `--proto`: `socks5`, `socks5-live`, `mtproto`, `mtproto-faketls`, `mtproto-live`, `live-socks5`, `live-mtproto`, а также передача `--engine-config-json <json|@path>` и инспекция `--inspect-settings <so_path>`.
+* **Визуализация (`tools/bench_viewer.html`)**: экспорт автономного HTML-отчёта (`--viewer <path>`), сравнение двух JSON-отчётов (`--compare a.json b.json`) и встроенный локальный веб-сервер (`--serve [port]`).
+
+---
+
+## 7. Структура репозитория, сборка и тестирование
 
 ### Дерево файлов
 
 ```text
 mirrlyengine/
 ├── .cargo/
-│   └── config.toml                              # Флаги линковки Android (16 KiB page size + SHA-1 build-id)
+│   └── config.toml                              # Флаги линковки Android (16 KiB page size, SHA-1 build-id, aes_armv8)
 ├── .github/
-│   └── workflows/ci.yml                         # CI: Windows, Linux, macOS, iOS, Android + проверка C-заголовка
+│   └── workflows/ci.yml                         # CI: Windows, Linux, macOS, iOS, Android (4 ABI) + проверка C-заголовка
 ├── docs/
 │   └── assets/
 │       └── logo.png                             # Логотип проекта
 ├── include/
-│   ├── mirrlyengine.h                           # Канонический C/C++/Swift заголовок (78 функций C-FFI)
+│   ├── mirrlyengine.h                           # Канонический C/C++/Swift заголовок (101 функция C-FFI)
 │   └── module.modulemap                         # Clang/Swift modulemap для Apple XCFramework
 ├── src/
+│   ├── bench/                                   # Изолированный бенчмарк, energy_survival, carrier_sim и bin_harness
+│   │   ├── bin_harness.rs
+│   │   ├── carrier_sim.rs
+│   │   ├── energy_survival.rs
+│   │   ├── external_engine.rs
+│   │   ├── metrics.rs
+│   │   ├── mock_upstream.rs
+│   │   ├── mod.rs
+│   │   ├── scenarios.rs
+│   │   └── tls_cert.rs
+│   ├── bin/
+│   │   └── mirrlybench.rs                       # CLI-раннер бенчмарков и релей-симулятор
+│   ├── autopilot.rs                             # Автономный 3-режимный AutoPilot, 3-plane escalation и кэш профилей
 │   ├── balancer.rs                              # Пер-DC скоринг доменов и BalancerHealthSummary
 │   ├── bridge.rs                                # Двунаправленный мост TCP <-> WebSocket
 │   ├── budget.rs                                # Семафор DialBudget и DNS Singleflight
+│   ├── cf_h2.rs                                 # Мультиплексированный HTTP/2 POST /api транспорт для Flowseal медиа
 │   ├── cfproxy.rs                               # Anycast CDN (Flowseal), Worker WSS, DoH, Happy Eyeballs
-│   ├── config.rs                                # Атомарные настройки, секреты, FakeTLS-домен, лимиты буферов
+│   ├── config.rs                                # Атомарные настройки, секреты, FakeTLS-домен, QoS и sysfs-телеметрия
 │   ├── crypto.rs                                # AES-256-CTR (Obfuscated2) и MsgSplitter
 │   ├── faketls.rs                               # Рукопожатие и фрейминг FakeTLS (ee-секреты)
 │   ├── generation_guard.rs                      # Изоляция поколений сети и конфигурации
-│   ├── lib.rs                                   # C-FFI и JNI экспорты, Tokio runtime, управление слушателями
+│   ├── lib.rs                                   # 101 C-FFI и 65 JNI экспортов, Tokio runtime, Settings JSON ABI
 │   ├── network_profile.rs                       # NetworkProfile (keep-alive 15..120 с, IP-политика) и SLI
 │   ├── node_independence.rs                     # Диверсификация кандидатов по ASN / префиксам / CF-RAY
 │   ├── platform.rs                              # Адаптер ОС (Android, Linux, Windows, macOS, iOS)
@@ -272,29 +323,33 @@ mirrlyengine/
 │   ├── socks5.rs                                # Локальный SOCKS5-сервер (RFC 1928/1929) и Socks5WarmSlot
 │   ├── tls_observability.rs                     # Метрики TLS-сессий и возобновления рукопожатий
 │   └── ws.rs                                    # WebSocket, TLS 1.3 record padding, ClientHello split
-├── tests/
-│   ├── adversarial_socket_buffer_challenge.rs   # Стресс-тесты динамического потолка буферов сокетов (до 8 МиБ)
-│   ├── background_generation_guard.rs           # Защита от перезаписи состояния устаревшим поколением сети
-│   ├── balancer_per_dc_scoring.rs               # Изоляция скоринга между DC и медиа-потоками
-│   ├── bridge_lifecycle.rs                      # Полузакрытие, дренаж, таймауты Pong и фрагментированные фреймы
-│   ├── cfproxy_429_quarantine.rs                # Карантин доменов при HTTP 429
-│   ├── cfproxy_scope_isolation.rs               # Изоляция пространств имён MTProto и SOCKS5
-│   ├── cross_platform_contract.rs               # Контракт C-FFI: коды бинда -3/-5, TCP_NODELAY, секреты, проберы
-│   ├── native_heartbeat_contract.rs             # Пинг/понг heartbeat и детект blackhole
-│   ├── network_anti_flapping.rs                 # Защита от флаппинга при обновлениях телеметрии
-│   ├── recovery_fault_injection.rs              # Инъекция отказов по ступеням восстановления
-│   ├── socket_buffer_runtime.rs                 # Применение буферов ОС к реальным сокетам
-│   ├── socks5_worker_transport.rs               # Канонический маппинг DC и транспорт SOCKS5 Worker
-│   ├── tls_disabled_transport.rs                # Работа plain WebSocket при выключенном TLS
-│   ├── transport_pool_contract.rs               # Контракт расчёта стендбай-пула и глобального бюджета
-│   └── worker_failover_flow_drain.rs            # Переключение воркера без сброса профиля сети
-├── Cargo.toml                                   # Манифест крейта (cdylib, staticlib, rlib)
+├── tests/                                       # 17 интеграционных тестовых наборов (74 теста)
+│   ├── adversarial_socket_buffer_challenge.rs
+│   ├── background_generation_guard.rs
+│   ├── balancer_per_dc_scoring.rs
+│   ├── bench_isolation.rs
+│   ├── bridge_lifecycle.rs
+│   ├── cfproxy_429_quarantine.rs
+│   ├── cfproxy_scope_isolation.rs
+│   ├── cross_platform_contract.rs
+│   ├── native_heartbeat_contract.rs
+│   ├── network_anti_flapping.rs
+│   ├── offline_and_energy_efficiency.rs
+│   ├── recovery_fault_injection.rs
+│   ├── socket_buffer_runtime.rs
+│   ├── socks5_worker_transport.rs
+│   ├── tls_disabled_transport.rs
+│   ├── transport_pool_contract.rs
+│   └── worker_failover_flow_drain.rs
+├── tools/
+│   └── bench_viewer.html                        # Автономный HTML-просмотрщик отчётов mirrlybench
+├── Cargo.toml                                   # Манифест крейта (cdylib, staticlib, rlib, bin mirrlybench)
 ├── Cargo.lock                                   # Зафиксированное дерево зависимостей
 ├── LICENSE                                      # GNU GPLv3
 └── README.md
 ```
 
-### Проверка заголовка и запуск всех тестов (`159` тестов на Windows / `160` на Unix)
+### Проверка заголовка и запуск всех тестов (`225` тестов со всеми фичами)
 
 На Windows (из окружения Visual Studio Build Tools 2022 `vcvars64.bat`):
 
@@ -302,6 +357,7 @@ mirrlyengine/
 call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
 cl /nologo /TC /Zs /WX /I . include\mirrlyengine.h
 cargo test --locked --all-features
+cargo test --locked --features heartbeat-test-utils
 ```
 
 На Linux и macOS:
@@ -311,7 +367,7 @@ cc -std=c99 -Wall -Wextra -Werror -fsyntax-only -I. include/mirrlyengine.h
 cargo test --locked --all-features
 ```
 
-Тестовый набор включает `99` модульных тестов (`src/`) и `60` интеграционных/контрактных тестов (`tests/`) на Windows (`61` на Unix с тестом `SetProtectSocketCallback`).
+При `--all-features` на Windows прогон включает `151` модульный тест (`src/`) и `74` интеграционных/контрактных теста (`tests/`) — суммарно `225` тестов (и `217` тестов при `--features heartbeat-test-utils`).
 
 ### Сборка бинарных артефактов для целевых платформ
 
@@ -320,35 +376,41 @@ cargo test --locked --all-features
 cargo build --locked --release
 
 # 2. Сборка под все 4 архитектуры Android (с поддержкой страниц 16 KiB из .cargo/config.toml)
-cargo ndk -t arm64-v8a -t armeabi-v7a -t x86 -t x86_64 --platform 26 build --release
+cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -t x86 --platform 23 -o target/jniLibs build --locked --release
 
-# Очистка отладочных символов NDK llvm-strip перед поставкой в jniLibs/ клиентских репозиториев
+# Очистка отладочных символов и проверка 16 KiB выравнивания (arm64-v8a / x86_64 -> 0x4000)
 llvm-strip --strip-all --remove-section=.comment --remove-section=.note.GNU-stack \
-  target/aarch64-linux-android/release/libmirrlyengine.so
+  target/jniLibs/arm64-v8a/libmirrlyengine.so
+llvm-readelf -lW target/jniLibs/arm64-v8a/libmirrlyengine.so
 
 # 3. Сборка XCFramework для iOS (на macOS)
 cargo build --locked --release --target aarch64-apple-ios
 cargo build --locked --release --target aarch64-apple-ios-sim
+cargo build --locked --release --target x86_64-apple-ios
 xcodebuild -create-xcframework \
   -library target/aarch64-apple-ios/release/libmirrlyengine.a -headers include \
   -library target/aarch64-apple-ios-sim/release/libmirrlyengine.a -headers include \
   -output target/MirrlyEngine.xcframework
+
+# 4. Запуск автономного бенчмарка mirrlybench
+cargo run --locked --release --features bench-cli --bin mirrlybench -- --mode ru_carriers --duration 60 --viewer target/report.html
 ```
 
 ---
 
-## 7. Безопасность, приватность и лицензия
+## 8. Безопасность, приватность и лицензия
 
 * **Строгая верификация сертификатов**: внешние TLS-соединения проверяют цепочку сертификатов через корневое хранилище `webpki_roots::TLS_SERVER_ROOTS` и валидируют SNI.
-* **Отсутствие платформенных блокировок**: движок не читает `/proc/self/*`, не проверяет подпись APK или имя пакета хост-приложения и работает идентично на всех 5 поддерживаемых ОС.
+* **Отсутствие платформенных блокировок**: движок не проверяет подпись APK или имя пакета хост-приложения и работает идентично на всех 5 поддерживаемых ОС.
 * **Локальная обработка**: весь трафик маршрутизируется в памяти процесса между локальным сокетом `127.0.0.1` и выбранным восходящим шлюзом без сторонней аналитики.
 * **Лицензия**: проект распространяется на условиях `GNU General Public License v3.0` (см. [LICENSE](LICENSE)).
 
 ---
 
-## 8. Экосистема и ссылки
+## 9. Экосистема и ссылки
 
-* **[Mirrly TG Proxy](https://github.com/joycecurcirt539-dot/Mirrly-TG-Proxy)**: клиент локального прокси (`MTProto` / `SOCKS5` на базе `libmirrlyengine.so`) и системного VPN (`libmirrlyvpn.so`) для Android.
+* **[Mirrly TG Proxy](https://github.com/joycecurcirt539-dot/Mirrly-TG-Proxy)**: Android-клиент локального прокси (`MTProto` / `SOCKS5` на базе `libmirrlyengine.so` через JNA) и системного VPN.
 * **[MirrlyGram](https://github.com/joycecurcirt539-dot/MirrlyGram)**: модифицированный клиент Telegram для Android со встроенным `libmirrlyengine.so` (через JNI-мост `MirrlyEngineController`).
+* **Mirrly Proxy (Windows Desktop)**: десктопный клиент на базе Rust/Tauri, подключающий `mirrlyengine` как прямую `rlib`-зависимость.
 * **[Flowseal](https://github.com/Flowseal)**: автор концепции маршрутизации трафика Telegram через Anycast CDN и WebSocket-сессии Cloudflare (`tg-ws-proxy`).
 * **Официальный Telegram-канал**: [@WhyOKyHb](https://t.me/WhyOKyHb) (новости разработки и релизы).
