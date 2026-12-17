@@ -1137,6 +1137,7 @@ fn run_blackbox_ffi_proxy_thermal(
                 .saturating_sub(proc_start.nonvoluntary_ctxt_switches),
         }),
         energy_survival: Some(es),
+        carrier_sim: None,
         device_hardware,
         effective_settings: parse_json_str(ffi, ffi.get_engine_settings_json),
         autopilot_snapshot: parse_json_str(ffi, ffi.get_auto_calibration_status_json),

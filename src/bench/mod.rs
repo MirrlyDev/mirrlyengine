@@ -1,5 +1,6 @@
 #[cfg(feature = "bench-cli")]
 pub mod bin_harness;
+pub mod carrier_sim;
 #[cfg(feature = "bench-cli")]
 pub mod external_engine;
 pub mod energy_survival;
@@ -8,6 +9,8 @@ pub mod mock_upstream;
 pub mod scenarios;
 pub mod tls_cert;
 
+use crate::bench::carrier_sim::{run_ru_carriers_live_suite, run_ru_carriers_suite};
+pub use crate::bench::carrier_sim::{CarrierRunMetrics, CarrierSimReport};
 use crate::bench::energy_survival::run_energy_survival_suite;
 use crate::bench::metrics::{capture_process_resources, process_rss_bytes, EngineCpuTracker};
 use crate::bench::mock_upstream::build_io_runtime;
@@ -30,7 +33,7 @@ use tokio_util::sync::CancellationToken;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BenchConfig {
-    /// "quick" | "ab_compare" | "energy_soak" | "gauntlet" | "offline_battery" | "energy_survival" | "full"
+    /// "quick" | "ab_compare" | "energy_soak" | "gauntlet" | "offline_battery" | "energy_survival" | "ru_carriers" | "ru_carriers_live" | "full"
     pub mode: String,
     pub duration_secs: Option<u64>,
     pub concurrency: Option<usize>,
@@ -44,6 +47,8 @@ pub struct BenchConfig {
     pub device_offline_confirmed: bool,
     #[serde(default)]
     pub engine_config_json: Option<String>,
+    #[serde(default)]
+    pub carrier_profile: Option<String>,
 }
 
 impl Default for BenchConfig {
@@ -60,6 +65,7 @@ impl Default for BenchConfig {
             device_label: None,
             device_offline_confirmed: false,
             engine_config_json: None,
+            carrier_profile: None,
         }
     }
 }
@@ -345,6 +351,8 @@ pub struct BenchReport {
     #[serde(default)]
     pub energy_survival: Option<EnergySurvivalReport>,
     #[serde(default)]
+    pub carrier_sim: Option<CarrierSimReport>,
+    #[serde(default)]
     pub device_hardware: Option<DeviceHardwareMetrics>,
     #[serde(default)]
     pub effective_settings: Option<serde_json::Value>,
@@ -588,6 +596,7 @@ fn evaluate_weak_spots(
     summary: &BenchSummary,
     scenarios: &[ScenarioResult],
     energy: Option<&EnergySurvivalReport>,
+    carrier_sim: Option<&CarrierSimReport>,
 ) -> Vec<WeakSpotDiagnostic> {
     let mut diags = Vec::new();
 
@@ -848,6 +857,42 @@ fn evaluate_weak_spots(
             ),
             metric_value: es.thermal_headroom_score as f64,
             threshold: 60.0,
+        });
+    }
+
+    if let Some(cs) = carrier_sim {
+        let all_dpi_ok = cs.carriers.iter().all(|c| c.dpi_evasion_pass);
+        let dpi_passed_cnt = cs.carriers.iter().filter(|c| c.dpi_evasion_pass).count();
+        diags.push(WeakSpotDiagnostic {
+            id: "ru_carriers_dpi_evasion".to_string(),
+            severity: if all_dpi_ok { "pass" } else { "fail" }.to_string(),
+            title: "RU Carriers Reactive TSPU DPI".to_string(),
+            detail: format!(
+                "{}/{} carriers passed unsplit-block + split-bypass check",
+                dpi_passed_cnt,
+                cs.carriers.len()
+            ),
+            metric_value: dpi_passed_cnt as f64,
+            threshold: cs.carriers.len() as f64,
+        });
+
+        let overall_sev = if cs.carriers_failed > 0 {
+            "fail"
+        } else if cs.carriers_warn > 0 {
+            "warn"
+        } else {
+            "pass"
+        };
+        diags.push(WeakSpotDiagnostic {
+            id: "ru_carriers_survival".to_string(),
+            severity: overall_sev.to_string(),
+            title: "RU Carriers Survival Matrix".to_string(),
+            detail: format!(
+                "Overall {}/1000 ({} PASS, {} WARN, {} FAIL)",
+                cs.overall_survival_score, cs.carriers_passed, cs.carriers_warn, cs.carriers_failed
+            ),
+            metric_value: cs.overall_survival_score as f64,
+            threshold: 800.0,
         });
     }
 
@@ -1211,11 +1256,23 @@ pub fn run_blocking(
     let is_offline_battery = mode == "offline_battery";
     let is_energy_survival =
         mode == "energy_survival" || mode == "proxy_thermal_audit" || mode == "blackbox_thermal";
+    let is_ru_carriers = mode == "ru_carriers" || mode == "carriers";
+    let is_ru_carriers_live = mode == "ru_carriers_live" || mode == "carriers_live";
+
+    if is_ru_carriers_live && cfg.device_offline_confirmed {
+        return Err("ru_carriers_live cannot run with --offline".to_string());
+    }
 
     let total_phases = match mode.as_str() {
         "ab_compare" | "full" => 8,
         "energy_soak" => 3,
         "energy_survival" | "proxy_thermal_audit" | "blackbox_thermal" => 5,
+        "ru_carriers" | "carriers" | "ru_carriers_live" | "carriers_live" => {
+            let cnt = crate::bench::carrier_sim::resolve_carrier_profiles(cfg.carrier_profile.as_deref())
+                .map(|v| v.len())
+                .unwrap_or(6);
+            1 + cnt
+        }
         "gauntlet" => {
             if cfg.include_live_probe {
                 8
@@ -1260,8 +1317,41 @@ pub fn run_blocking(
     let mut ab_comparisons = Vec::new();
     let mut chat_starvation_ratio = 1.0_f64;
     let mut energy_survival: Option<EnergySurvivalReport> = None;
+    let mut carrier_sim: Option<CarrierSimReport> = None;
 
-    if is_energy_survival {
+    if is_ru_carriers_live {
+        if !cancel.is_cancelled() {
+            let (cs_scenarios, cs_report) = run_ru_carriers_live_suite(
+                &cfg,
+                &eng_rt,
+                &io_rt,
+                &tls_mat,
+                &cpu_tracker,
+                &cancel,
+                1,
+                total_phases,
+                progress.as_ref(),
+            )?;
+            scenarios.extend(cs_scenarios);
+            carrier_sim = Some(cs_report);
+        }
+    } else if is_ru_carriers {
+        if !cancel.is_cancelled() {
+            let (cs_scenarios, cs_report) = run_ru_carriers_suite(
+                &cfg,
+                &eng_rt,
+                &io_rt,
+                &tls_mat,
+                &cpu_tracker,
+                &cancel,
+                1,
+                total_phases,
+                progress.as_ref(),
+            )?;
+            scenarios.extend(cs_scenarios);
+            carrier_sim = Some(cs_report);
+        }
+    } else if is_energy_survival {
         if !cancel.is_cancelled() {
             let (es_scenarios, es_report) = run_energy_survival_suite(
                 &cfg,
@@ -1673,7 +1763,13 @@ pub fn run_blocking(
     };
 
     let summary = compute_summary(&micro_results, &scenarios, chat_starvation_ratio);
-    let diagnostics = evaluate_weak_spots(&cfg, &summary, &scenarios, energy_survival.as_ref());
+    let diagnostics = evaluate_weak_spots(
+        &cfg,
+        &summary,
+        &scenarios,
+        energy_survival.as_ref(),
+        carrier_sim.as_ref(),
+    );
     let total_duration_ms = t_start.elapsed().as_millis() as u64;
     let hardware_offline_verified = cfg.device_offline_confirmed;
     let proc_end = capture_process_resources();
@@ -1725,6 +1821,7 @@ pub fn run_blocking(
         binary_meta: None,
         process_metrics,
         energy_survival,
+        carrier_sim,
         device_hardware,
         effective_settings: serde_json::from_str(&crate::build_engine_settings_json()).ok(),
         autopilot_snapshot: serde_json::from_str(&crate::autopilot::get_auto_calibration_status_json()).ok(),
@@ -1749,6 +1846,7 @@ mod tests {
             device_label: Some("unit-test-pc".to_string()),
             device_offline_confirmed: false,
             engine_config_json: None,
+            carrier_profile: None,
         };
 
         let report = run_blocking(cfg, CancellationToken::new(), None).expect("bench succeeds");
@@ -1774,6 +1872,7 @@ mod tests {
             device_label: Some("unit-test-gauntlet".to_string()),
             device_offline_confirmed: false,
             engine_config_json: None,
+            carrier_profile: None,
         };
         let g_report = run_blocking(g_cfg, CancellationToken::new(), None).expect("gauntlet succeeds");
         assert_eq!(g_report.schema_version, 3);
@@ -1800,6 +1899,7 @@ mod tests {
             device_label: Some("unit-test-offline".to_string()),
             device_offline_confirmed: true,
             engine_config_json: None,
+            carrier_profile: None,
         };
         let o_report = run_blocking(o_cfg, CancellationToken::new(), None).expect("offline succeeds");
         assert!(o_report.hardware_offline_verified);
@@ -1823,6 +1923,7 @@ mod tests {
             device_label: Some("unit-test-energy".to_string()),
             device_offline_confirmed: false,
             engine_config_json: None,
+            carrier_profile: None,
         };
 
         let report = run_blocking(cfg, CancellationToken::new(), None).expect("energy_survival succeeds");
@@ -1938,6 +2039,7 @@ mod tests {
             device_label: Some("Antigravity Neural Claude Gemini Host".to_string()),
             device_offline_confirmed: false,
             engine_config_json: None,
+            carrier_profile: None,
         };
         let mut rep = run_blocking(cfg, CancellationToken::new(), None).expect("bench succeeds");
         rep.binary_meta = Some(BinaryArtifactMeta {
@@ -1968,6 +2070,7 @@ mod tests {
             device_label: Some("worker-threads-test".to_string()),
             device_offline_confirmed: false,
             engine_config_json: Some(r#"{"worker_threads":3,"autopilot_mode":0}"#.to_string()),
+            carrier_profile: None,
         };
         let rep = run_blocking(cfg, CancellationToken::new(), None).expect("quick bench succeeds");
         assert_eq!(rep.platform.worker_threads, 3);
@@ -1977,6 +2080,104 @@ mod tests {
 
         let _ = crate::SetRuntimeWorkerThreads(prev_req as std::os::raw::c_int);
         crate::autopilot::set_auto_pilot_mode(prev_ap);
+    }
+
+    #[test]
+    fn ru_carriers_suite_exercises_russian_profiles() {
+        let cfg = BenchConfig {
+            mode: "ru_carriers".to_string(),
+            duration_secs: Some(2),
+            concurrency: Some(2),
+            worker_threads: Some(2),
+            inject_rtt_ms: 0,
+            include_micro: false,
+            include_live_probe: false,
+            live_probe_domain: None,
+            device_label: Some("unit-test-ru-carriers".to_string()),
+            device_offline_confirmed: false,
+            engine_config_json: None,
+            carrier_profile: Some("all".to_string()),
+        };
+        let rep = run_blocking(cfg, CancellationToken::new(), None).expect("ru_carriers succeeds");
+        assert_eq!(rep.scenarios.len(), 6);
+        let cs = rep.carrier_sim.expect("carrier_sim populated");
+        assert_eq!(cs.mode_kind, "local_mock");
+        assert_eq!(cs.carriers.len(), 6);
+        for c in &cs.carriers {
+            assert!(c.dpi_evasion_pass, "carrier {} failed reactive DPI probe", c.id);
+            assert!(c.packets_verified > 0, "carrier {} verified 0 packets", c.id);
+            assert!(c.survival_score > 0, "carrier {} survival_score is 0", c.id);
+        }
+        assert!(rep.diagnostics.iter().any(|d| d.id == "ru_carriers_dpi_evasion"));
+        assert!(rep.diagnostics.iter().any(|d| d.id == "ru_carriers_survival"));
+    }
+
+    #[test]
+    fn carrier_sim_live_tcp_target_and_wifi_calibration() {
+        use crate::bench::carrier_sim::{
+            resolve_carrier_profiles, CarrierSimRelay, RelayUpstreamTarget,
+        };
+        use crate::bench::mock_upstream::{
+            bench_dial_upstream_ws, spawn_mock_upstream, FaultInjection, UpstreamBehavior,
+        };
+        use tokio_rustls::TlsAcceptor;
+
+        let io_rt = build_io_runtime(2).expect("io runtime");
+        let tls_mat = Arc::new(IsolatedTlsMaterial::generate().expect("tls mat"));
+        let mock = spawn_mock_upstream(
+            io_rt.handle(),
+            Some(TlsAcceptor::from(tls_mat.server_config.clone())),
+            UpstreamBehavior::Socks5Echo { skip_init_64: true },
+            FaultInjection::default(),
+        )
+        .expect("spawn mock");
+
+        let profile = resolve_carrier_profiles(Some("ru_mts"))
+            .expect("resolve ru_mts")
+            .into_iter()
+            .next()
+            .expect("ru_mts profile");
+
+        let relay = CarrierSimRelay::new_with_options(profile, 0.15, 25, None);
+        let relay_addr = relay
+            .spawn_listener_for(
+                io_rt.handle(),
+                RelayUpstreamTarget::LiveTcp {
+                    connect_addr: mock.addr,
+                    sni_match: "bench.mirrly.local".to_string(),
+                },
+                true,
+                false,
+            )
+            .expect("spawn LiveTcp relay");
+
+        io_rt.block_on(async {
+            let unsplit = tokio::time::timeout(
+                Duration::from_millis(600),
+                bench_dial_upstream_ws(relay_addr, Some(&tls_mat), true, false, false, None),
+            )
+            .await;
+            assert!(
+                !matches!(unsplit, Ok(Ok(_))),
+                "unsplit ClientHello should be blocked by LiveTcp DPI inspector"
+            );
+
+            let ws = tokio::time::timeout(
+                Duration::from_millis(1200),
+                bench_dial_upstream_ws(relay_addr, Some(&tls_mat), true, true, true, None),
+            )
+            .await
+            .expect("split dial timeout")
+            .expect("split dial ok");
+            let _ = ws.close().await;
+        });
+
+        assert!(relay.counters.dpi_blocked_unsplit.load(Ordering::Relaxed) >= 1);
+        assert!(relay.counters.dpi_passed_split.load(Ordering::Relaxed) >= 1);
+        drop(relay);
+        mock.cancel.cancel();
+        std::thread::sleep(Duration::from_millis(25));
+        assert_eq!(mock.active_conns.load(Ordering::Relaxed), 0);
     }
 }
 

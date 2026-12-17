@@ -777,6 +777,18 @@
       </div>
     </div>
 
+    <!-- Russian Mobile Carrier Simulator Matrix -->
+    <div id="carrierSimPanel" class="group-card hidden">
+      <div class="group-head">
+        <h2 class="group-title">Симулятор мобильных операторов РФ (CarrierSimRelay)</h2>
+        <span id="carrierSimNote" class="group-note"></span>
+      </div>
+      <div id="carrierSimKpiGrid" class="kpi-strip"></div>
+      <div style="overflow-x:auto">
+        <table id="carrierSimTable"></table>
+      </div>
+    </div>
+
     <!-- Android Power Telemetry (when present) -->
     <div id="androidPowerPanel" class="group-card hidden">
       <div class="group-head">
@@ -949,6 +961,10 @@
 
   function getEnergySurvival(rep) {
     return rep?.energy_survival || null;
+  }
+
+  function getCarrierSim(rep) {
+    return rep?.carrier_sim || null;
   }
 
   function deltaPct(a, b) {
@@ -2495,6 +2511,106 @@
     }
   }
 
+  function renderCarrierSim() {
+    const primary = getPrimaryReport();
+    const stress = getStressReport();
+    const csA = getCarrierSim(primary) || getCarrierSim(stress);
+    const csB = isCompareMode() ? getCarrierSim(reportB) : null;
+    $('carrierSimPanel').classList.toggle('hidden', !csA && !csB);
+    if (!csA && !csB) return;
+
+    const base = csA || csB;
+    const lblA = labelForReport(primary || reportA, 'A');
+    const lblB = reportB ? labelForReport(reportB, 'B') : 'B';
+
+    const liveTag = base.mode_kind === 'live_wifi' && base.live_target
+      ? ` · Живой Wi-Fi: ${base.live_target} (база ${fmt(base.live_wifi_baseline_rtt_ms || 0, 1)} мс)`
+      : '';
+    if (csA && csB) {
+      $('carrierSimNote').textContent = `Выживаемость ${csA.overall_survival_score} против ${csB.overall_survival_score}/1000 · ${escapeHtml(base.mode_kind)}${liveTag}`;
+    } else {
+      $('carrierSimNote').textContent = `Общий индекс ${base.overall_survival_score}/1000 · PASS ${base.carriers_passed} · WARN ${base.carriers_warn} · FAIL ${base.carriers_failed} · ${base.mode_kind}${liveTag}`;
+    }
+
+    const kpis = [
+      {
+        label: 'Индекс по операторам',
+        val: csA && csB ? `${csA.overall_survival_score} против ${csB.overall_survival_score}` : `${base.overall_survival_score} / 1000`,
+        sub: csA && csB
+          ? fmtDeltaTag(deltaPct(csA.overall_survival_score, csB.overall_survival_score), true) + ` · PASS ${csA.carriers_passed}/${csB.carriers_passed}`
+          : (base.mode_kind === 'live_wifi' && base.live_target
+              ? `Режим live_wifi · цель ${escapeHtml(base.live_target)}`
+              : `Фильтр: ${escapeHtml(base.profile_filter)} · ${base.carriers.length} профилей`)
+      },
+      {
+        label: base.mode_kind === 'live_wifi' ? 'База Wi-Fi и профили' : 'Прохождение профилей',
+        val: csA && csB ? `${csA.carriers_passed}/${csA.carriers.length} · ${csB.carriers_passed}/${csB.carriers.length}` : `${base.carriers_passed} / ${base.carriers.length} PASS`,
+        sub: base.mode_kind === 'live_wifi'
+          ? `Wi-Fi RTT ${fmt(base.live_wifi_baseline_rtt_ms || 0, 1)} мс · WARN ${base.carriers_warn} · FAIL ${base.carriers_failed}`
+          : `WARN ${base.carriers_warn} · FAIL ${base.carriers_failed}`
+      },
+      {
+        label: 'Реактивный ТСПУ DPI',
+        val: `${base.carriers.filter(c => c.dpi_evasion_pass).length} / ${base.carriers.length} OK`,
+        sub: 'Блок целого ClientHello + пропуск split'
+      },
+      {
+        label: 'Средний хвост модема',
+        val: `${fmt(base.carriers.reduce((a, c) => a + (c.modem_radio_tail_mw || 0), 0) / Math.max(1, base.carriers.length), 1)} мВт`,
+        sub: 'Расчёт RRC-пробуждений и активного радио'
+      }
+    ];
+
+    $('carrierSimKpiGrid').innerHTML = kpis.map((k) => `
+      <div class="kpi-cell">
+        <div class="kpi-label">${escapeHtml(k.label)}</div>
+        <div class="kpi-val" style="font-size:15.5px">${escapeHtml(k.val)}</div>
+        <div class="kpi-sub">${k.sub}</div>
+      </div>
+    `).join('');
+
+    if (csA && csB) {
+      $('carrierSimTable').innerHTML = `<thead><tr>
+        <th>Оператор</th><th>${escapeHtml(lblA)}</th><th>${escapeHtml(lblB)}</th>
+        <th class="num">Дельта баллов</th><th class="num">p99 (A / B)</th><th class="num">Доставка (A / B)</th><th>DPI</th>
+      </tr></thead><tbody>${csA.carriers.map((ac) => {
+        const bc = (csB.carriers || []).find((x) => x.id === ac.id);
+        const bScore = bc ? bc.survival_score : 0;
+        const pts = bScore - ac.survival_score;
+        return `<tr>
+          <td><strong>${escapeHtml(ac.name)}</strong> <span class="group-note">${escapeHtml(ac.id)}</span></td>
+          <td>${ac.survival_score} (${escapeHtml(ac.verdict)})</td>
+          <td>${bc ? `${bScore} (${escapeHtml(bc.verdict)})` : '—'}</td>
+          <td class="num">${pts >= 0 ? '+' : ''}${pts}</td>
+          <td class="num">${fmt(ac.loaded_p99_ms, 1)} / ${bc ? fmt(bc.loaded_p99_ms, 1) : '—'} мс</td>
+          <td class="num">${fmt(ac.packet_delivery_pct, 1)}% / ${bc ? fmt(bc.packet_delivery_pct, 1) : '—'}%</td>
+          <td>${ac.dpi_evasion_pass && (!bc || bc.dpi_evasion_pass) ? 'PASS' : 'FAIL'}</td>
+        </tr>`;
+      }).join('')}</tbody>`;
+    } else {
+      $('carrierSimTable').innerHTML = `<thead><tr>
+        <th>Оператор</th><th>Статус</th><th class="num">Балл</th><th class="num">Доставка</th>
+        <th class="num">p50</th><th class="num">p99</th><th class="num">Bloat</th>
+        <th>ТСПУ DPI</th><th class="num">CGNAT</th><th class="num">Handover TTR</th><th class="num">Хвост мВт</th>
+      </tr></thead><tbody>${base.carriers.map((c) => {
+        const sevCls = c.verdict === 'PASS' ? 'sev-pass' : (c.verdict === 'WARN' ? 'sev-warn' : 'sev-fail');
+        return `<tr>
+          <td><strong>${escapeHtml(c.name)}</strong> <span class="group-note">${escapeHtml(c.operator_group)}</span></td>
+          <td><span class="diag-status ${sevCls}">${escapeHtml(c.verdict)}</span></td>
+          <td class="num">${c.survival_score}</td>
+          <td class="num">${fmt(c.packet_delivery_pct, 1)}%</td>
+          <td class="num">${fmt(c.baseline_p50_ms, 1)} мс</td>
+          <td class="num">${fmt(c.loaded_p99_ms, 1)} мс</td>
+          <td class="num">${fmt(c.bufferbloat_ratio, 2)}x</td>
+          <td>${c.dpi_evasion_pass ? 'PASS' : 'FAIL'}</td>
+          <td class="num">${fmt(c.cgnat_recovery_pct, 0)}%</td>
+          <td class="num">${fmt(c.handover_ttr_ms, 1)} мс</td>
+          <td class="num">${fmt(c.modem_radio_tail_mw, 1)} мВт</td>
+        </tr>`;
+      }).join('')}</tbody>`;
+    }
+  }
+
   function render() {
     const hasData = Boolean(reportA);
     $('emptyDrop').classList.toggle('hidden', hasData);
@@ -2504,6 +2620,7 @@
     renderBinaryCompare();
     renderHeroAndKpis();
     renderEnergySurvival();
+    renderCarrierSim();
     renderAndroidPower();
     renderDiagnostics();
     populateScenarioSelect();

@@ -22,8 +22,13 @@ fn print_help() {
            mirrlybench [OPTIONS]\n\
          \n\
          OPTIONS:\n\
-           --mode <quick|ab_compare|energy_soak|energy_survival|proxy_thermal_audit|gauntlet|offline_battery|full>\n\
+           --mode <quick|ab_compare|energy_soak|energy_survival|ru_carriers|ru_carriers_live|proxy_thermal_audit|gauntlet|offline_battery|full>\n\
                                                        Benchmark profile (default: quick)\n\
+           --carrier <all|ru_mts|ru_megafon|ru_yota|ru_beeline|ru_t2|ru_metro_edge>\n\
+                                                       Carrier profile filter for ru_carriers / ru_carriers_live\n\
+           --carrier-relay <profile>                   Run interactive 127.0.0.1 carrier relay over Wi-Fi\n\
+           --upstream <host:port>                      Upstream host:port for --carrier-relay (default: cloudflare.com:443)\n\
+           --sni <host>                                Optional SNI match override for --carrier-relay\n\
            --duration <secs>                           Duration override (min 60s; default 60s, live-session 300s)\n\
            --concurrency <n>                           Concurrent client streams\n\
            --threads <n>                               Tokio worker threads (1..16)\n\
@@ -211,6 +216,11 @@ fn spawn_isolated_binary_worker(
     }
     if let Some(ref domain) = cfg.live_probe_domain {
         cmd.arg("--domain").arg(domain);
+    }
+    if let Some(ref carrier) = cfg.carrier_profile {
+        if !carrier.trim().is_empty() {
+            cmd.arg("--carrier").arg(carrier);
+        }
     }
     if let Some(ref cfg_json) = cfg.engine_config_json {
         if !cfg_json.trim().is_empty() {
@@ -422,6 +432,39 @@ fn print_report_summary(report: &BenchReport) {
                     q.wakeups_per_sec
                 );
             }
+        }
+    }
+
+    if let Some(ref cs) = report.carrier_sim {
+        println!(
+            "\n=== RU Mobile Carrier Simulator ({}) — Overall Survival: {}/1000 (PASS={}, WARN={}, FAIL={}) ===",
+            cs.mode_kind, cs.overall_survival_score, cs.carriers_passed, cs.carriers_warn, cs.carriers_failed
+        );
+        if let Some(ref tgt) = cs.live_target {
+            println!(
+                "  Live Wi-Fi Target: {} | Wi-Fi Baseline RTT: {:.1} ms",
+                tgt, cs.live_wifi_baseline_rtt_ms
+            );
+        }
+        println!(
+            "  {:<14} {:<6} {:<5} {:>7} {:>7} {:>7} {:>6} {:>5} {:>7} {:>8} {:>7}",
+            "Carrier", "Verdict", "Score", "Deliv%", "p50ms", "p99ms", "Bloat", "DPI", "CGNAT%", "HandTTR", "Tail mW"
+        );
+        for c in &cs.carriers {
+            println!(
+                "  {:<14} {:<6} {:>5} {:>6.1}% {:>7.1} {:>7.1} {:>5.2}x {:<5} {:>6.1}% {:>6.1}ms {:>7.1}",
+                c.id,
+                c.verdict,
+                c.survival_score,
+                c.packet_delivery_pct,
+                c.baseline_p50_ms,
+                c.loaded_p99_ms,
+                c.bufferbloat_ratio,
+                if c.dpi_evasion_pass { "PASS" } else { "FAIL" },
+                c.cgnat_recovery_pct,
+                c.handover_ttr_ms,
+                c.modem_radio_tail_mw
+            );
         }
     }
 
@@ -774,6 +817,31 @@ fn print_binary_comparison(a: &BenchReport, b: &BenchReport) {
             pct_delta(ea.wake_first_byte_p99_ms, eb.wake_first_byte_p99_ms)
         );
     }
+    if let (Some(ca), Some(cb)) = (&a.carrier_sim, &b.carrier_sim) {
+        let cs_pts = cb.overall_survival_score as i64 - ca.overall_survival_score as i64;
+        println!(
+            "\nRU Carriers Score: A={} | B={} | {:+} pts | {:+.1}%",
+            ca.overall_survival_score,
+            cb.overall_survival_score,
+            cs_pts,
+            pct_delta(ca.overall_survival_score as f64, cb.overall_survival_score as f64)
+        );
+        for ac in &ca.carriers {
+            if let Some(bc) = cb.carriers.iter().find(|x| x.id == ac.id) {
+                println!(
+                    "  {:<14}: A={} ({}) -> B={} ({}) | delta={:+} pts | p99 {:.1}->{:.1}ms",
+                    ac.id,
+                    ac.survival_score,
+                    ac.verdict,
+                    bc.survival_score,
+                    bc.verdict,
+                    bc.survival_score as i64 - ac.survival_score as i64,
+                    ac.loaded_p99_ms,
+                    bc.loaded_p99_ms
+                );
+            }
+        }
+    }
 }
 
 fn main() {
@@ -802,6 +870,10 @@ fn main() {
     let mut serve_dc_ips: Option<String> = None;
     let mut inspect_settings_so: Option<PathBuf> = None;
     let mut engine_config_json: Option<String> = None;
+    let mut carrier_relay_profile: Option<String> = None;
+    let mut relay_upstream: Option<String> = None;
+    let mut relay_sni: Option<String> = None;
+    let mut explicit_duration: Option<u64> = None;
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -821,6 +893,7 @@ fn main() {
                 i += 1;
                 if let Some(v) = args.get(i).and_then(|s| s.parse().ok()) {
                     cfg.duration_secs = Some(v);
+                    explicit_duration = Some(v);
                 }
             }
             "--concurrency" => {
@@ -848,6 +921,30 @@ fn main() {
                 i += 1;
                 if let Some(v) = args.get(i) {
                     cfg.live_probe_domain = Some(v.clone());
+                }
+            }
+            "--carrier" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.carrier_profile = Some(v.clone());
+                }
+            }
+            "--carrier-relay" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    carrier_relay_profile = Some(v.clone());
+                }
+            }
+            "--upstream" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    relay_upstream = Some(v.clone());
+                }
+            }
+            "--sni" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    relay_sni = Some(v.clone());
                 }
             }
             "--label" => {
@@ -1076,6 +1173,25 @@ fn main() {
             engine_config_json.as_deref(),
         ) {
             eprintln!("mirrly-so server error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if let Some(ref relay_prof) = carrier_relay_profile {
+        let upstream = relay_upstream
+            .as_deref()
+            .or(cfg.live_probe_domain.as_deref())
+            .unwrap_or("cloudflare.com:443");
+        let port = listen_port.unwrap_or(18443);
+        if let Err(e) = mirrlyengine::bench::carrier_sim::run_interactive_carrier_relay(
+            relay_prof,
+            upstream,
+            port,
+            relay_sni.as_deref(),
+            explicit_duration,
+        ) {
+            eprintln!("carrier-relay error: {e}");
             std::process::exit(1);
         }
         return;
