@@ -8,6 +8,15 @@
 
 <br/>
 
+**[ Русский ](README.md)** &nbsp;|&nbsp; **[ English ](README_EN.md)**
+
+<br/>
+
+[![CI](https://github.com/joycecurcirt539-dot/mirrlyengine/actions/workflows/ci.yml/badge.svg)](https://github.com/joycecurcirt539-dot/mirrlyengine/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/badge/Релиз-v1.0.0-1E293B?logo=github&logoColor=00E676)](https://github.com/joycecurcirt539-dot/mirrlyengine/releases)
+[![Downloads](https://img.shields.io/github/downloads/joycecurcirt539-dot/mirrlyengine/total?color=1E293B&logo=github&logoColor=0088CC)](https://github.com/joycecurcirt539-dot/mirrlyengine/releases)
+[![Stars](https://img.shields.io/github/stars/joycecurcirt539-dot/mirrlyengine?color=1E293B&logo=github&logoColor=F5A623)](https://github.com/joycecurcirt539-dot/mirrlyengine/stargazers)
+<br/>
 [![Rust](https://img.shields.io/badge/Ядро-Rust_Tokio-1E293B?logo=rust&logoColor=DEA584)](src/lib.rs)
 [![Windows](https://img.shields.io/badge/Desktop-Windows-1E293B?logo=windows&logoColor=0078D6)](#2-поддерживаемые-платформы-и-форматы-поставки)
 [![Linux](https://img.shields.io/badge/Desktop-Linux-1E293B?logo=linux&logoColor=FCC624)](#2-поддерживаемые-платформы-и-форматы-поставки)
@@ -406,3 +415,15 @@ xcodebuild -create-xcframework \
 * **[MirrlyBench](https://github.com/joycecurcirt539-dot/MirrlyBench)**: бенчмарк для Android и ПК (`desktop/`, `mirrlybench` CLI и HTML-отчёты), использующий `mirrlyengine` (`feature = "bench-cli"`).
 * **[Flowseal](https://github.com/Flowseal)**: автор концепции маршрутизации трафика Telegram через Anycast CDN и WebSocket-сессии Cloudflare (`tg-ws-proxy`).
 * **Официальный Telegram-канал**: [@WhyOKyHb](https://t.me/WhyOKyHb) (новости разработки и релизы).
+
+---
+
+## Динамика звёзд
+
+<a href="https://www.star-history.com/?repos=joycecurcirt539-dot%2Fmirrlyengine&type=timeline&logscale=&releases=&legend=top-right">
+ <picture>
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=joycecurcirt539-dot/mirrlyengine&type=timeline&theme=dark&logscale&legend=top-left" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=joycecurcirt539-dot/mirrlyengine&type=timeline&theme=light&logscale&legend=top-left" />
+   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=joycecurcirt539-dot/mirrlyengine&type=timeline&logscale&legend=top-left" />
+ </picture>
+</a>
