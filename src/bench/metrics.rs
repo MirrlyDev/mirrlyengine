@@ -1291,6 +1291,7 @@ pub fn adaptive_sample_interval(phase_dur: Duration) -> Duration {
 
 #[cfg(test)]
 mod metrics_tests {
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
     #[test]
     fn count_pid_threads_reports_live_process_threads() {
         let count = super::count_pid_threads(std::process::id());

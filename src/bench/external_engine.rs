@@ -3685,6 +3685,7 @@ mod tests {
         verify_res_pq_packet(&fake_res, &nonce).unwrap();
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
     #[test]
     fn test_capture_pid_resources_self() {
         let snap = capture_pid_resources(std::process::id())

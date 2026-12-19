@@ -34,7 +34,11 @@ jobs:
         run: cargo build --locked --release
       - name: Verify C header compiles against C compiler
         run: cc -std=c99 -fsyntax-only -Iinclude include/mirrlyengine.h
+      - name: Install Linux ARM64 cross-compiler
+        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
       - name: Check Linux ARM64 cross-compilation
+        env:
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
         run: cargo check --locked --target aarch64-unknown-linux-gnu
 
   macos-and-ios:
