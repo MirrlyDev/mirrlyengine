@@ -2297,6 +2297,7 @@ pub async fn run_proxy(
     cancel_root: CancellationToken,
     cancel_sessions: Arc<parking_lot::RwLock<CancellationToken>>,
     listener: TcpListener,
+    companion_listener: Option<TcpListener>,
 ) -> std::io::Result<()> {
     {
         let mut m = DC_OPT.write();
@@ -2346,13 +2347,15 @@ pub async fn run_proxy(
         });
     }
 
-    crate::platform::run_accept_loop(
+    let pool_accept = pool.clone();
+    crate::platform::run_accept_loop_dual(
         listener,
+        companion_listener,
         cancel_root.clone(),
         crate::platform::DEFAULT_MAX_INCOMING_SESSIONS,
         "MTProto",
-        |conn| {
-            let p = pool.clone();
+        move |conn| {
+            let p = pool_accept.clone();
             let cancel = cancel_sessions.read().child_token();
             async move {
                 handle_client(p, conn, cancel).await;

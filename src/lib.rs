@@ -521,27 +521,28 @@ pub unsafe extern "C" fn StartProxy(
 
     let handle = rt.spawn(async move {
         let _done_signal = ListenerDoneSignal(Some(done_tx));
-        let addr = format!("{}:{}", host_task, go_port);
-        match platform::bind_local_tcp(&addr) {
-            Ok((listener, bound_port)) => {
+        let addr_label = format!("{}:{}", host_task, go_port);
+        match platform::bind_local_tcp_with_loopback_v6(&host_task, go_port) {
+            Ok((listener, companion_listener, resolved_host, bound_port)) => {
                 let _ = tx.send(Ok(bound_port));
                 if let Err(e) = run_proxy(
                     pool_task,
-                    host_task,
+                    resolved_host,
                     bound_port,
                     map_task,
                     cancel_root,
                     cancel_sessions_task,
                     listener,
+                    companion_listener,
                 )
                 .await
                 {
-                    crate::lerror!("listen on {}: {}", addr, e);
+                    crate::lerror!("listen on {}: {}", addr_label, e);
                 }
             }
             Err(e) => {
                 let kind = e.kind();
-                let _ = tx.send(Err((kind, format!("listen on {}: {}", addr, e))));
+                let _ = tx.send(Err((kind, format!("listen on {}: {}", addr_label, e))));
             }
         }
     });
@@ -631,25 +632,26 @@ pub unsafe extern "C" fn StartSocks5Proxy(
 
     let handle = rt.spawn(async move {
         let _done_signal = ListenerDoneSignal(Some(done_tx));
-        let addr = format!("{}:{}", host_task, go_port);
-        match platform::bind_local_tcp(&addr) {
-            Ok((listener, bound_port)) => {
+        let addr_label = format!("{}:{}", host_task, go_port);
+        match platform::bind_local_tcp_with_loopback_v6(&host_task, go_port) {
+            Ok((listener, companion_listener, resolved_host, bound_port)) => {
                 let _ = tx.send(Ok(bound_port));
                 if let Err(e) = run_socks5_server(
-                    host_task,
+                    resolved_host,
                     bound_port,
                     cancel_root,
                     cancel_sessions_task,
                     listener,
+                    companion_listener,
                 )
                 .await
                 {
-                    crate::lerror!("listen socks5 on {}: {}", addr, e);
+                    crate::lerror!("listen socks5 on {}: {}", addr_label, e);
                 }
             }
             Err(e) => {
                 let kind = e.kind();
-                let _ = tx.send(Err((kind, format!("listen socks5 on {}: {}", addr, e))));
+                let _ = tx.send(Err((kind, format!("listen socks5 on {}: {}", addr_label, e))));
             }
         }
     });
@@ -1627,10 +1629,23 @@ pub extern "C" fn GetDomainBalancerStatusJson() -> *mut c_char {
     CString::new(s).unwrap_or_default().into_raw()
 }
 
+fn block_on_engine_runtime<F>(fut: F) -> F::Output
+where
+    F: std::future::Future + Send,
+    F::Output: Send,
+{
+    let rt = runtime();
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::scope(|s| s.spawn(|| rt.block_on(fut)).join())
+            .expect("engine runtime helper thread panicked")
+    } else {
+        rt.block_on(fut)
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn GetDialBudgetStatsJson() -> *mut c_char {
-    let rt = runtime();
-    let stats = rt.block_on(async { budget::DIAL_BUDGET.stats().await });
+    let stats = block_on_engine_runtime(async { budget::DIAL_BUDGET.stats().await });
     let s = serde_json::to_string(&stats).unwrap_or_else(|_| "{}".to_string());
     CString::new(s).unwrap_or_default().into_raw()
 }
@@ -1752,9 +1767,8 @@ pub unsafe extern "C" fn PingHost(
     } else {
         timeout_ms as u64
     };
-    let rt = runtime();
     let (success, rtt_ms, ip_or_err) =
-        rt.block_on(async { prober::ping_tcp_host(&host, p, to_ms).await });
+        block_on_engine_runtime(async { prober::ping_tcp_host(&host, p, to_ms).await });
     let json_val = if success {
         serde_json::json!({
             "success": true,
@@ -1785,9 +1799,8 @@ pub unsafe extern "C" fn PingWorker(
     } else {
         timeout_ms as u64
     };
-    let rt = runtime();
     let (status, rtt_opt) =
-        rt.block_on(async { prober::ping_worker_endpoint(&domain, to_ms).await });
+        block_on_engine_runtime(async { prober::ping_worker_endpoint(&domain, to_ms).await });
     let json_val = serde_json::json!({
         "status": status,
         "rtt_ms": rtt_opt
@@ -1810,8 +1823,8 @@ pub unsafe extern "C" fn ProbeTransportHealth(
     } else {
         timeout_ms as u64
     };
-    let rt = runtime();
-    let res = rt.block_on(async { prober::probe_transport_health(mode, &domain, to_ms).await });
+    let res =
+        block_on_engine_runtime(async { prober::probe_transport_health(mode, &domain, to_ms).await });
     let json = serde_json::to_string(&res).unwrap_or_else(|_| "{}".to_string());
     CString::new(json).unwrap_or_default().into_raw()
 }

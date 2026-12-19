@@ -1,6 +1,6 @@
 [package]
 name = "mirrlyengine"
-version = "1.0.0"
+version = "6.0.0"
 edition = "2021"
 authors = ["R1Xern (Mirrly Dev)"]
 description = "Mirrly Engine - Cross-Platform Native MTProto & SOCKS5 Cloudflare Proxy Core"

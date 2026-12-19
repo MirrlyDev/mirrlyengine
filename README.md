@@ -13,7 +13,7 @@
 <br/>
 
 [![CI](https://github.com/joycecurcirt539-dot/mirrlyengine/actions/workflows/ci.yml/badge.svg)](https://github.com/joycecurcirt539-dot/mirrlyengine/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/badge/Релиз-v1.0.0-1E293B?logo=github&logoColor=00E676)](https://github.com/joycecurcirt539-dot/mirrlyengine/releases)
+[![Release](https://img.shields.io/badge/Релиз-v6.0.0-1E293B?logo=github&logoColor=00E676)](https://github.com/joycecurcirt539-dot/mirrlyengine/releases)
 [![Downloads](https://img.shields.io/github/downloads/joycecurcirt539-dot/mirrlyengine/total?color=1E293B&logo=github&logoColor=0088CC)](https://github.com/joycecurcirt539-dot/mirrlyengine/releases)
 [![Stars](https://img.shields.io/github/stars/joycecurcirt539-dot/mirrlyengine?color=1E293B&logo=github&logoColor=F5A623)](https://github.com/joycecurcirt539-dot/mirrlyengine/stargazers)
 <br/>
@@ -34,7 +34,7 @@
 [![Mirrly TG Proxy](https://img.shields.io/badge/Прокси-Mirrly_TG_Proxy-1E293B?logo=github&logoColor=38BDF8)](https://github.com/joycecurcirt539-dot/Mirrly-TG-Proxy)
 [![License](https://img.shields.io/badge/GPLv3-1E293B)](LICENSE)
 
-*Единое сетевое ядро маршрутизации трафика Telegram без системного VPN. Поднимает локальные шлюзы `SOCKS5` и `MTProto`, мультиплексирует медиапотоки через `HTTP/2 /api` и тёплые пулы WebSocket поверх Cloudflare Anycast CDN и пользовательских доменов Cloudflare Worker, управляет автономным `AutoPilot` с трёхплоскостной диагностикой и адаптивным тепловым QoS и включает изолированный бенчмарк-стенд `mirrlybench`.*
+*Единое сетевое ядро маршрутизации трафика Telegram без системного VPN. Выпуск **MirrlyEngine V6 (`v6.0.0`)** повышает стабильность, снижает энергопотребление и задержки: двойной локальный слушатель `127.0.0.1` + `[::1]`, потокобезопасные синхронные C-FFI проберы, мультиплексирование `HTTP/2 /api`, автономный 3-режимный `AutoPilot` и адаптивный тепловой QoS `0`/`1`/`2` с нулевыми пробуждениями в простое.*
 
 ---
 
@@ -77,9 +77,11 @@
 * Rust-клиент `Mirrly Proxy` для Windows подключает этот репозиторий напрямую как `rlib`-зависимость в Cargo workspace.
 
 ### Основные подсистемы
-* **Два локальных шлюза (`127.0.0.1`, включая эфемерный порт `0`)**:
+* **Два локальных шлюза (`127.0.0.1` и сопутствующий `[::1]`, включая эфемерный порт `0`)**:
   * **`SOCKS5` (`RFC 1928` / `RFC 1929`)**: аутентификация за константное время (`SHA-256`), распознавание IPv4/IPv6-подсетей Telegram (`DC1`–`DC5`, `DC203`, медиа-узлы), управляемый 0-RTT оптимистичный ответ (`SetSocks5Optimistic`), тёплый пул `Socks5WarmSlot` и защищённый прямой TCP-пасстру (`dial_direct_tcp`) для сторонних хостов.
   * **`MTProto` (`Obfuscated2` + `FakeTLS`)**: секреты `dd<32_hex>` и `ee<32_hex><domain_hex>`, верификация `FakeTLS ClientHello` (HMAC-SHA256 и защита от повторов), демультиплексирование по дата-центрам и медиа-потокам, нарезка пакетов `MsgSplitter` и шардированный пул `WsPool`.
+  * **Двойной loopback IPv4 + IPv6 (`bind_local_tcp_with_loopback_v6`)**: при привязке к `127.0.0.1`, `localhost` или `0.0.0.0` дополнительно открывается изолированный сокет `[::1]:port` (`IPV6_V6ONLY`), чтобы клиенты с приоритетом IPv6 (например, TDLib / Unigram) подключались без отказов и лишних таймаутов.
+* **Безопасность вызовов C-FFI из async-контекста (`block_on_engine_runtime`)**: синхронные проберы (`PingHost`, `PingWorker`, `ProbeTransportHealth`, `GetDialBudgetStatsJson`) корректно работают даже при вызове из активного Tokio runtime без аварийного `SIGABRT`.
 * **Мультиплексированный транспорт `HTTP/2 /api` и WebSocket (`src/cf_h2.rs`, `src/ws.rs`, `src/cfproxy.rs`)**:
   * Два режима аплинка: распределённый пул Cloudflare Anycast CDN ([Flowseal](https://github.com/Flowseal) `kws1..kws5`) и пользовательский Cloudflare Worker (`WSS /apiws`).
   * Мультиплексирование дискретных RPC-пакетов MTProto через `HTTP/2 POST /api` (TLS ALPN `h2`) для медиапотоков с автоматическим откатом на WebSocket при отсутствии поддержки `/api` или срабатывании порт-80 rescue.
@@ -167,7 +169,7 @@ flowchart TD
     subgraph Engine ["2. Ядро mirrlyengine (Rust / Tokio)"]
         FFI["src/lib.rs\n101 C-FFI (mirrlyengine.h) + 65 Android JNI"]
         AutoPilot["src/autopilot.rs\n3-режимный AutoPilot • 3-Plane Escalation • Кэш профилей"]
-        Listeners{"Локальные TCP-слушатели\n127.0.0.1:port"}
+        Listeners{"Локальные TCP-слушатели\n127.0.0.1 / [::1]:port"}
         Socks5["src/socks5.rs\nSOCKS5 (RFC 1928/1929) + Socks5WarmSlot"]
         Mtproto["src/proxy.rs + src/faketls.rs + src/crypto.rs\nMTProto Obfuscated2 / FakeTLS + WsPool"]
         Bridge["src/bridge.rs\nДвунаправленный мост + Heartbeat / Drain"]
@@ -279,6 +281,20 @@ flowchart TD
   * Запуск и A/B-сравнение скомпилированных `.dll` / `.so` / `.dylib` или сторонних прокси (`mirrly-so`, `tg-ws-proxy`, `mtg`, `telemt`, `cmd`, `attach`) в изолированном дочернем процессе по протоколам `socks5`, `socks5-live`, `mtproto`, `mtproto-faketls`, `mtproto-live`, `live-socks5`, `live-mtproto`.
 * **Визуализация и CLI**: сам CLI-раннер `mirrlybench` и интерактивный HTML-просмотрщик отчётов вынесены в репозиторий [MirrlyBench](https://github.com/joycecurcirt539-dot/MirrlyBench) (`desktop/`).
 
+### Результаты замеров `MirrlyEngine V6` (`v6.0.0`)
+
+Стенд: `Windows x86_64` (`mirrlyengine.dll`, релизная сборка), последовательные прогоны через `mirrlybench` (длительность от `60` с на режим, реальная сеть без локальных моков для `live`-режимов):
+
+| Режим | Длит. | Балл (шкала) | Доставка / Устойчивость | Задержка `p50` / `p99` | CPU / Пиковый RSS | Простой (энергия / wakeups) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`energy_survival`** (4 домена Flowseal, Screen OFF/ON, QoS `0`/`1`/`2`) | `62` с | **`1239`** (open ref-1000)<br/>`1000/1000` survival | `100.00%` (`2624/2624`)<br/>Wake: `100.0%` (`8` зомби поймано, `0` зависаний) | `23.73` / `63.14` мс<br/>Wake `p50`: `31.6` мс | `2.37%` / `17.2` МиБ<br/>QoS `0->2`: `-92.5%` CPU, `-91.5%` power | `0.45` мВт / `0.00` в с<br/>`5.71` мДж/МиБ (`0.04` мАч/100 МиБ) |
+| **`quick --live`** (loopback + крипто-ядра + live-пробы) | `72.4` с | **`1208`** (open ref-1000) | `18 603.3` Мбит/с sustained (`23 965.7` peak)<br/>`1018` rps, `throttle 0.99`, `0` утечек сокетов | `15.82` / `16.37` мс | `7.90%` / `19.8` МиБ | `0.00%` / `0` wakeups в standby |
+| **`mtproto-live`** (реальная сеть, изолированный PID) | `61.6` с | **`863`** (open ref-1000)<br/>`1000/1000` survival | `100.00%` (`446/446`)<br/>Wake: `100.0%` | `130.55` / `905.85` мс<br/>Wake `p50`: `372.2` мс | `0.03%` / `13.4` МиБ | `0.73` мВт / `0.00` в с (`0.001%` CPU) |
+| **`socks5-live`** (реальная сеть, изолированный PID) | `62` с | **`851`** (open ref-1000)<br/>`998/1000` survival | `99.56%` (`452/454`)<br/>Wake: `100.0%` | `121.46` / `873.65` мс<br/>Wake `p50`: `373.3` мс | `0.04%` / `12.2` МиБ | `0.53` мВт / `0.00` в с (`0.000%` CPU) |
+| **`ru_carriers_live`** (6 профилей операторов РФ через живую сеть) | `108.2` с | **`871/1000`** overall | `5 PASS`, `1 WARN`, `0 FAIL`<br/>`CGNAT`: `100.0%`, `DPI`: `6/6` обход | `201.17` / `808.88` мс | `0.01%` / `11.3` МиБ | — |
+
+По профилям `ru_carriers_live`: `MTS` `895` (`PASS`, `97.5%`), `MegaFon` `897` (`PASS`, `97.4%`), `T2` `872` (`PASS`, `95.5%`), `Yota` `857` (`PASS`, `97.7%`), `Beeline` `855` (`PASS`, `95.1%`), `Metro / Weak LTE` `854` (`WARN`, `89.5%`). Live-проба в `quick --live`: `pclead.co.uk` — `ALIVE` (`252` мс, `TLL`, `FLOWSEAL_WS_80`), прямой `149.154.167.51` — `CONNECT_TIMEOUT`.
+
 ---
 
 ## 7. Структура репозитория, сборка и тестирование
@@ -328,7 +344,7 @@ mirrlyengine/
 │   ├── socks5.rs                                # Локальный SOCKS5-сервер (RFC 1928/1929) и Socks5WarmSlot
 │   ├── tls_observability.rs                     # Метрики TLS-сессий и возобновления рукопожатий
 │   └── ws.rs                                    # WebSocket, TLS 1.3 record padding, ClientHello split
-├── tests/                                       # 17 интеграционных тестовых наборов (74 теста)
+├── tests/                                       # 17 интеграционных тестовых наборов (75 тестов)
 │   ├── adversarial_socket_buffer_challenge.rs
 │   ├── background_generation_guard.rs
 │   ├── balancer_per_dc_scoring.rs
@@ -352,7 +368,7 @@ mirrlyengine/
 └── README.md
 ```
 
-### Проверка заголовка и запуск всех тестов (`225` тестов со всеми фичами)
+### Проверка заголовка и запуск всех тестов (`227` тестов со всеми фичами)
 
 На Windows (из окружения Visual Studio Build Tools 2022 `vcvars64.bat`):
 
@@ -370,7 +386,7 @@ cc -std=c99 -Wall -Wextra -Werror -fsyntax-only -I. include/mirrlyengine.h
 cargo test --locked --all-features
 ```
 
-При `--all-features` на Windows прогон включает `151` модульный тест (`src/`) и `74` интеграционных/контрактных теста (`tests/`) — суммарно `225` тестов (и `217` тестов при `--features heartbeat-test-utils`).
+При `--all-features` на Windows прогон включает `152` модульных теста (`src/`) и `75` интеграционных/контрактных тестов (`tests/`) — суммарно `227` тестов (и `219` тестов при `--features heartbeat-test-utils`).
 
 ### Сборка бинарных артефактов для целевых платформ
 

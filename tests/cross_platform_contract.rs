@@ -14,7 +14,7 @@ use mirrlyengine::{
     SetZombiePoolMaxAgeSecs, StartProxy, StartSocks5Proxy, StopMtprotoProxy, StopProxy,
     StopSocks5Proxy, SetAutoPilotEnabled, IsAutoPilotEnabled, StartAutoCalibration,
     CancelAutoCalibration, GetAutoCalibrationStatusJson, ResetAutoCalibrationCache, GetTcpMss,
-    GetDohMode, SetBatteryQoSLevel, GetBatteryQoSLevel, SetDevicePowerTelemetry, SetAutoPilotMode,
+    GetDialBudgetStatsJson, GetDohMode, SetBatteryQoSLevel, GetBatteryQoSLevel, SetDevicePowerTelemetry, SetAutoPilotMode,
     GetAutoPilotMode, GetEngineSettingsSchemaJson, GetEngineSettingsJson,
     ApplyEngineSettingsJson,
 };
@@ -959,4 +959,31 @@ fn stop_proxy_cancels_active_autopilot_calibration() {
     assert_ne!(status_val["state"], "running", "StopProxy must cancel running calibration");
 
     SetAutoPilotMode(prev_mode);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn blocking_ffi_probers_do_not_panic_inside_tokio_runtime() {
+    let _lock = FFI_TEST_LOCK.lock();
+
+    let budget_ptr = GetDialBudgetStatsJson();
+    assert!(!budget_ptr.is_null());
+    let budget_str = unsafe { CStr::from_ptr(budget_ptr) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe { FreeString(budget_ptr) };
+    let _: serde_json::Value =
+        serde_json::from_str(&budget_str).expect("valid dial budget stats JSON");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port() as c_int;
+    let host = CString::new("127.0.0.1").unwrap();
+    let ping_ptr = unsafe { PingHost(host.as_ptr(), port, 500) };
+    assert!(!ping_ptr.is_null());
+    let ping_str = unsafe { CStr::from_ptr(ping_ptr) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe { FreeString(ping_ptr) };
+    let ping_val: serde_json::Value =
+        serde_json::from_str(&ping_str).expect("valid PingHost JSON");
+    assert_eq!(ping_val["success"], true);
 }

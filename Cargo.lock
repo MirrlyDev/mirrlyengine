@@ -425,7 +425,7 @@ dependencies = [
 
 [[package]]
 name = "mirrlyengine"
-version = "1.0.0"
+version = "6.0.0"
 dependencies = [
  "aes",
  "base64",

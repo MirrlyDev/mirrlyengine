@@ -13,7 +13,7 @@
 <br/>
 
 [![CI](https://github.com/joycecurcirt539-dot/mirrlyengine/actions/workflows/ci.yml/badge.svg)](https://github.com/joycecurcirt539-dot/mirrlyengine/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/badge/Release-v1.0.0-1E293B?logo=github&logoColor=00E676)](https://github.com/joycecurcirt539-dot/mirrlyengine/releases)
+[![Release](https://img.shields.io/badge/Release-v6.0.0-1E293B?logo=github&logoColor=00E676)](https://github.com/joycecurcirt539-dot/mirrlyengine/releases)
 [![Downloads](https://img.shields.io/github/downloads/joycecurcirt539-dot/mirrlyengine/total?color=1E293B&logo=github&logoColor=0088CC)](https://github.com/joycecurcirt539-dot/mirrlyengine/releases)
 [![Stars](https://img.shields.io/github/stars/joycecurcirt539-dot/mirrlyengine?color=1E293B&logo=github&logoColor=F5A623)](https://github.com/joycecurcirt539-dot/mirrlyengine/stargazers)
 <br/>
@@ -23,7 +23,7 @@
 [![Telegram](https://img.shields.io/badge/Telegram-@WhyOKyHb-1E293B?logo=telegram&logoColor=26A5E4)](https://t.me/WhyOKyHb)
 [![License](https://img.shields.io/badge/GPLv3-1E293B)](LICENSE)
 
-*Single proxy routing core for Telegram traffic without a system-wide VPN. Exposes local `SOCKS5` and `MTProto` listeners, multiplexes media flows over `HTTP/2 /api` and warm WebSocket pools via Cloudflare Anycast CDN or custom Cloudflare Workers, runs an autonomous 3-mode `AutoPilot` with thermal QoS, and ships an isolated benchmark module.*
+*Single proxy routing core for Telegram traffic without a system-wide VPN. **MirrlyEngine V6 (`v6.0.0`)** improves stability, cuts idle power and CPU overhead, and reduces latency: dual `127.0.0.1` + `[::1]` loopback listeners, Tokio-safe synchronous C-FFI probers, multiplexed `HTTP/2 /api`, 3-mode `AutoPilot`, and adaptive thermal QoS `0`/`1`/`2` with zero standby wakeups.*
 
 ---
 
@@ -66,9 +66,11 @@ Client applications (`Mirrly TG Proxy`, `MirrlyGram`, `Mirrly Proxy` for Windows
 * The Windows desktop client `Mirrly Proxy` links this crate directly as a Cargo `rlib` workspace dependency.
 
 ### Core Capabilities
-* **Two local listeners (`127.0.0.1`, including ephemeral port `0`)**:
+* **Two local listeners (`127.0.0.1` with optional `[::1]` companion, including ephemeral port `0`)**:
   * **`SOCKS5` (`RFC 1928` / `RFC 1929`)**: constant-time `SHA-256` credential verification, Telegram IPv4/IPv6 subnet classification (`DC1`–`DC5`, `DC203`, media nodes), configurable 0-RTT optimistic reply (`SetSocks5Optimistic`), warm slot pool (`Socks5WarmSlot`), and socket-protected direct TCP passthrough (`dial_direct_tcp`) for non-Telegram hosts.
   * **`MTProto` (`Obfuscated2` + `FakeTLS`)**: supports `dd<32_hex>` and `ee<32_hex><domain_hex>` secrets, HMAC-SHA256 `FakeTLS ClientHello` verification with replay protection, per-DC/media demultiplexing, `MsgSplitter` packet framing, and sharded `WsPool`.
+  * **Dual IPv4 + IPv6 loopback (`bind_local_tcp_with_loopback_v6`)**: binding `127.0.0.1`, `localhost`, or `0.0.0.0` also opens an isolated `[::1]:port` listener (`IPV6_V6ONLY`) so IPv6-preferring clients (such as TDLib / Unigram) connect without timeouts.
+* **Tokio-safe synchronous C-FFI (`block_on_engine_runtime`)**: `PingHost`, `PingWorker`, `ProbeTransportHealth`, and `GetDialBudgetStatsJson` run safely even when invoked from inside an active Tokio runtime without triggering `SIGABRT`.
 * **Multiplexed `HTTP/2 /api` and WebSocket Upstream (`src/cf_h2.rs`, `src/ws.rs`, `src/cfproxy.rs`)**:
   * Two uplink modes: distributed Cloudflare Anycast CDN ([Flowseal](https://github.com/Flowseal) `kws1..kws5`) and custom Cloudflare Worker (`WSS /apiws`).
   * Discrete MTProto RPC multiplexing over `HTTP/2 POST /api` (TLS ALPN `h2`) for Flowseal media flows with automatic WebSocket fallback and port-80 rescue H2 bypass.
@@ -122,7 +124,7 @@ flowchart TD
     subgraph Engine ["2. mirrlyengine Core (Rust / Tokio)"]
         FFI["src/lib.rs\n101 C-FFI (mirrlyengine.h) + 65 Android JNI"]
         AutoPilot["src/autopilot.rs\n3-Mode AutoPilot • 3-Plane Escalation • Profile Cache"]
-        Listeners{"Local TCP Listeners\n127.0.0.1:port"}
+        Listeners{"Local TCP Listeners\n127.0.0.1 / [::1]:port"}
         Socks5["src/socks5.rs\nSOCKS5 (RFC 1928/1929) + Socks5WarmSlot"]
         Mtproto["src/proxy.rs + src/faketls.rs + src/crypto.rs\nMTProto Obfuscated2 / FakeTLS + WsPool"]
         Bridge["src/bridge.rs\nBidirectional Pump + Heartbeat / Drain"]
@@ -177,11 +179,25 @@ flowchart TD
 
 `src/bench/` (enabled by `bench-runner`, extended black-box driver by `bench-cli`) exposes in-process benchmarks (`StartEngineBenchmark`, `GetEngineBenchmarkStatusJson`, `StopEngineBenchmark`) completely isolated from global `STATS`. It powers both the mobile app and desktop CLI/HTML viewer in [MirrlyBench](https://github.com/joycecurcirt539-dot/MirrlyBench).
 
+### `MirrlyEngine V6` (`v6.0.0`) Benchmark Results
+
+Environment: `Windows x86_64` (`mirrlyengine.dll`, release build), sequential `mirrlybench` runs (`>= 60` s per mode, live internet traffic for `live` modes):
+
+| Mode | Dur. | Score | Delivery / Reliability | Latency `p50` / `p99` | CPU / Peak RSS | Idle (power / wakeups) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`energy_survival`** (4 Flowseal domains, Screen OFF/ON, QoS `0`/`1`/`2`) | `62` s | **`1239`** (open ref-1000)<br/>`1000/1000` survival | `100.00%` (`2624/2624`)<br/>Wake: `100.0%` (`8` zombies caught, `0` stalls) | `23.73` / `63.14` ms<br/>Wake `p50`: `31.6` ms | `2.37%` / `17.2` MiB<br/>QoS `0->2`: `-92.5%` CPU, `-91.5%` power | `0.45` mW / `0.00`/s<br/>`5.71` mJ/MiB (`0.04` mAh/100 MiB) |
+| **`quick --live`** (loopback + crypto micro + live probes) | `72.4` s | **`1208`** (open ref-1000) | `18 603.3` Mbps sustained (`23 965.7` peak)<br/>`1018` rps, `throttle 0.99`, `0` leaked sockets | `15.82` / `16.37` ms | `7.90%` / `19.8` MiB | `0.00%` / `0` standby wakeups |
+| **`mtproto-live`** (live network, isolated PID) | `61.6` s | **`863`** (open ref-1000)<br/>`1000/1000` survival | `100.00%` (`446/446`)<br/>Wake: `100.0%` | `130.55` / `905.85` ms<br/>Wake `p50`: `372.2` ms | `0.03%` / `13.4` MiB | `0.73` mW / `0.00`/s (`0.001%` CPU) |
+| **`socks5-live`** (live network, isolated PID) | `62` s | **`851`** (open ref-1000)<br/>`998/1000` survival | `99.56%` (`452/454`)<br/>Wake: `100.0%` | `121.46` / `873.65` ms<br/>Wake `p50`: `373.3` ms | `0.04%` / `12.2` MiB | `0.53` mW / `0.00`/s (`0.000%` CPU) |
+| **`ru_carriers_live`** (6 RU carrier profiles over live Wi-Fi) | `108.2` s | **`871/1000`** overall | `5 PASS`, `1 WARN`, `0 FAIL`<br/>`CGNAT`: `100.0%`, `DPI`: `6/6` pass | `201.17` / `808.88` ms | `0.01%` / `11.3` MiB | — |
+
+Per-carrier `ru_carriers_live` breakdown: `MTS` `895` (`PASS`, `97.5%`), `MegaFon` `897` (`PASS`, `97.4%`), `T2` `872` (`PASS`, `95.5%`), `Yota` `857` (`PASS`, `97.7%`), `Beeline` `855` (`PASS`, `95.1%`), `Metro / Weak LTE` `854` (`WARN`, `89.5%`). Live probe in `quick --live`: `pclead.co.uk` `ALIVE` (`252` ms, `TLL`, `FLOWSEAL_WS_80`), direct `149.154.167.51` `CONNECT_TIMEOUT`.
+
 ---
 
 ## 7. Building and Testing
 
-### Header Check & Test Suite (`225` tests with `--all-features`)
+### Header Check & Test Suite (`227` tests with `--all-features`)
 
 On Windows (inside VS Build Tools 2022 `vcvars64.bat`):
 ```bat

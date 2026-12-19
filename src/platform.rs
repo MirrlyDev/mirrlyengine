@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::ffi::CString;
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::raw::{c_char, c_int, c_void};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -186,6 +186,10 @@ pub(crate) fn bind_local_tcp(addr: &str) -> std::io::Result<(tokio::net::TcpList
     let socket =
         socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
     configure_socket_platform(&socket);
+    if sock_addr.is_ipv6() {
+        // Keep IPv6 loopback isolated from IPv4 127.0.0.1 / 0.0.0.0 listeners on Unix/Apple/Android.
+        let _ = socket.set_only_v6(true);
+    }
 
     #[cfg(unix)]
     {
@@ -203,6 +207,56 @@ pub(crate) fn bind_local_tcp(addr: &str) -> std::io::Result<(tokio::net::TcpList
     let listener = tokio::net::TcpListener::from_std(std_listener)?;
     let bound_port = listener.local_addr()?.port();
     Ok((listener, bound_port))
+}
+
+fn format_bind_addr(host: &str, port: u16) -> String {
+    let trimmed = host.trim();
+    if trimmed.parse::<Ipv6Addr>().is_ok() {
+        format!("[{}]:{}", trimmed, port)
+    } else {
+        format!("{}:{}", trimmed, port)
+    }
+}
+
+/// Binds the primary local listener and, for IPv4 loopback/wildcard hosts (`127.0.0.1`,
+/// `localhost`, or `0.0.0.0`), opens a non-fatal companion `[::1]:<port>` listener so clients
+/// resolving `localhost` to IPv6 (e.g. TDLib / Unigram with `prefer_ipv6`) connect seamlessly.
+pub(crate) fn bind_local_tcp_with_loopback_v6(
+    host: &str,
+    port: u16,
+) -> std::io::Result<(tokio::net::TcpListener, Option<tokio::net::TcpListener>, String, u16)> {
+    let raw = host.trim();
+    let primary_host = if raw.is_empty() || raw.eq_ignore_ascii_case("localhost") {
+        "127.0.0.1".to_string()
+    } else {
+        raw.to_string()
+    };
+
+    let primary_addr = format_bind_addr(&primary_host, port);
+    let (primary_listener, bound_port) = bind_local_tcp(&primary_addr)?;
+
+    let wants_v6_loopback = matches!(
+        primary_host.parse::<IpAddr>(),
+        Ok(IpAddr::V4(v4)) if v4 == Ipv4Addr::LOCALHOST || v4 == Ipv4Addr::UNSPECIFIED
+    );
+
+    let companion_v6 = if wants_v6_loopback {
+        let v6_addr = format!("[::1]:{}", bound_port);
+        match bind_local_tcp(&v6_addr) {
+            Ok((v6_listener, _)) => {
+                crate::linfo!("IPv6 loopback companion listening on {}", v6_addr);
+                Some(v6_listener)
+            }
+            Err(e) => {
+                crate::ldebug!("Optional IPv6 loopback companion {} unavailable: {}", v6_addr, e);
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    Ok((primary_listener, companion_v6, primary_host, bound_port))
 }
 
 /// Returns the default `NetworkProfile.transport` for the host OS.
@@ -348,6 +402,32 @@ pub(crate) async fn run_accept_loop<F, Fut>(
     }
 }
 
+/// Runs `run_accept_loop` across the primary listener and an optional `[::1]` companion
+/// listener concurrently under a shared cancellation token so shutdown drains both sockets.
+pub(crate) async fn run_accept_loop_dual<F, Fut>(
+    primary: tokio::net::TcpListener,
+    companion: Option<tokio::net::TcpListener>,
+    cancel_root: CancellationToken,
+    max_sessions: usize,
+    label: &str,
+    on_accept: F,
+) where
+    F: Fn(tokio::net::TcpStream) -> Fut + Clone,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    if let Some(companion_listener) = companion {
+        let on_accept_v6 = on_accept.clone();
+        let cancel_v6 = cancel_root.clone();
+        let label_v6 = format!("{} [::1]", label);
+        tokio::join!(
+            run_accept_loop(primary, cancel_root, max_sessions, label, on_accept),
+            run_accept_loop(companion_listener, cancel_v6, max_sessions, &label_v6, on_accept_v6),
+        );
+    } else {
+        run_accept_loop(primary, cancel_root, max_sessions, label, on_accept).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -421,6 +501,50 @@ mod tests {
         let mut buf = [0u8; 1];
         let _ = tokio::time::timeout(Duration::from_millis(50), c1.read(&mut buf)).await;
         drop((c1, _c2, _c3));
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn dual_loopback_binds_localhost_and_accepts_v4_and_v6_when_available() {
+        let (primary, companion, resolved_host, port) =
+            bind_local_tcp_with_loopback_v6("localhost", 0).unwrap();
+        assert_eq!(resolved_host, "127.0.0.1");
+        assert!(port > 0);
+
+        let has_v6 = companion.is_some();
+        let cancel = CancellationToken::new();
+        let accepted = Arc::new(AtomicUsize::new(0));
+
+        let loop_cancel = cancel.clone();
+        let loop_accepted = accepted.clone();
+        let server = tokio::spawn(async move {
+            run_accept_loop_dual(primary, companion, loop_cancel, 8, "DualTest", move |_conn| {
+                let accepted = loop_accepted.clone();
+                async move {
+                    accepted.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+            .await;
+        });
+
+        let _v4 = tokio::net::TcpStream::connect(format!("127.0.0.1:{}", port))
+            .await
+            .unwrap();
+        let mut expected = 1;
+        if has_v6 {
+            let _v6 = tokio::net::TcpStream::connect(format!("[::1]:{}", port))
+                .await
+                .unwrap();
+            expected += 1;
+        }
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(accepted.load(Ordering::SeqCst), expected);
+
         cancel.cancel();
         tokio::time::timeout(Duration::from_secs(1), server)
             .await

@@ -115,6 +115,7 @@ pub async fn run_socks5_server(
     cancel_root: CancellationToken,
     cancel_sessions: Arc<parking_lot::RwLock<CancellationToken>>,
     listener: TcpListener,
+    companion_listener: Option<TcpListener>,
 ) -> std::io::Result<()> {
     linfo!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
     linfo!("  SOCKS5 Proxy started");
@@ -127,12 +128,13 @@ pub async fn run_socks5_server(
     }
     ensure_warm_pool_housekeeper(cancel_root.clone());
 
-    crate::platform::run_accept_loop(
+    crate::platform::run_accept_loop_dual(
         listener,
+        companion_listener,
         cancel_root,
         crate::platform::DEFAULT_MAX_INCOMING_SESSIONS,
         "SOCKS5",
-        |conn| {
+        move |conn| {
             let cancel = cancel_sessions.read().child_token();
             async move {
                 handle_socks5_client(conn, cancel).await;
