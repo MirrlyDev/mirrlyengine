@@ -29,7 +29,7 @@
 
 <h3>Support Development</h3>
 
-Mirrly projects are free and open-source. You can support ongoing development via bank card, SBP, Mir Pay, or Yandex Pay:
+Mirrly projects are free and open-source. You can support ongoing development via bank card, SBP, Mir Pay, Yandex Pay, or cryptocurrency:
 
 <br/>
 
@@ -38,6 +38,23 @@ Mirrly projects are free and open-source. You can support ongoing development vi
 [![Yandex Tips](https://img.shields.io/badge/Yandex_Tips-SBP_%C2%B7_Yandex_Pay-1E293B?style=for-the-badge&labelColor=0F172A&logo=lightning&logoColor=FFCC00)](https://tips.yandex.ru/guest/payment/3754149)
 &nbsp;
 [![DaLink](https://img.shields.io/badge/DaLink-Cards_%C2%B7_Wallets-1E293B?style=for-the-badge&labelColor=0F172A&logo=githubsponsors&logoColor=26A5E4)](https://dalink.to/cartneyzix)
+
+<br/>
+
+<details>
+<summary><b>Cryptocurrency (USDT: TON · TRC20 · ERC20)</b></summary>
+
+<br/>
+
+| Coin | Network | Address |
+| :--- | :--- | :--- |
+| **USDT** | TON | `UQB7l819Ov3h35PGVn2O35xiDZhMSenXbTVyDFYmA22OOOiN` |
+| **USDT** | TRON (TRC20) | `TJM5rwzE3YDn6txr9mA85BkVpoaQ1gNHdX` |
+| **USDT** | Ethereum (ERC20) | `0x8b84c9364e9098EB001815ad6ccDcf0Ac336c2D6` |
+
+<sub>Send only USDT on the matching network.</sub>
+
+</details>
 
 ---
 

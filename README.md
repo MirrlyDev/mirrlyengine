@@ -40,7 +40,7 @@
 
 <h3>Поддержать разработку</h3>
 
-Проекты экосистемы Mirrly распространяются бесплатно и с открытым исходным кодом. Поддержать дальнейшее развитие ядра и клиентов можно банковской картой, через СБП, Mir Pay или Яндекс Пэй:
+Проекты экосистемы Mirrly распространяются бесплатно и с открытым исходным кодом. Поддержать дальнейшее развитие ядра и клиентов можно банковской картой, через СБП, Mir Pay, Яндекс Пэй или криптовалютой:
 
 <br/>
 
@@ -49,6 +49,23 @@
 [![Яндекс Чаевые](https://img.shields.io/badge/Яндекс_Чаевые-СБП_%C2%B7_Яндекс_Пэй-1E293B?style=for-the-badge&labelColor=0F172A&logo=lightning&logoColor=FFCC00)](https://tips.yandex.ru/guest/payment/3754149)
 &nbsp;
 [![DaLink](https://img.shields.io/badge/DaLink-Карты_%C2%B7_Кошельки-1E293B?style=for-the-badge&labelColor=0F172A&logo=githubsponsors&logoColor=26A5E4)](https://dalink.to/cartneyzix)
+
+<br/>
+
+<details>
+<summary><b>Криптовалюта (USDT: TON · TRC20 · ERC20)</b></summary>
+
+<br/>
+
+| Монета | Сеть | Адрес |
+| :--- | :--- | :--- |
+| **USDT** | TON | `UQB7l819Ov3h35PGVn2O35xiDZhMSenXbTVyDFYmA22OOOiN` |
+| **USDT** | TRON (TRC20) | `TJM5rwzE3YDn6txr9mA85BkVpoaQ1gNHdX` |
+| **USDT** | Ethereum (ERC20) | `0x8b84c9364e9098EB001815ad6ccDcf0Ac336c2D6` |
+
+<sub>Отправляйте только USDT в выбранной сети.</sub>
+
+</details>
 
 ---
 
