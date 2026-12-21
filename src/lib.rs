@@ -783,6 +783,53 @@ pub extern "C" fn ResetNetworkSockets() {
 }
 
 #[no_mangle]
+pub extern "C" fn SoftHandoverReconnect() {
+    soft_handover_reconnect_for_reason("soft handover reconnect");
+}
+
+pub(crate) fn soft_handover_reconnect_for_reason(reason: &str) {
+    generation_guard::invalidate_profile();
+    recovery::reset();
+    cfproxy::reset_global_uplink_backoff();
+    cfproxy::clear_all_recovery_cooldowns();
+
+    crate::linfo!(
+        "SoftHandoverReconnect: refreshing idle pools and clearing backoff reason={} (preserving active sessions, DoH cache, balancer ranking, and 429 quarantine)",
+        reason
+    );
+
+    socks5::clear_socks5_warm_pool();
+    cf_h2::clear_pool();
+
+    let screen_on = config::is_screen_on();
+    let online = !network_profile::is_network_offline();
+    let has_socks_demand = socks5::has_recent_socks5_demand();
+
+    {
+        let guard = mtproto_state_cell().lock();
+        if let Some(ref state) = *guard {
+            let pool = state.pool.clone();
+            runtime().spawn(async move {
+                if screen_on && online {
+                    let map = DC_OPT.read().clone();
+                    pool.reset_and_warmup(&map).await;
+                } else {
+                    pool.reset().await;
+                }
+            });
+        }
+    }
+
+    if screen_on && online && has_socks_demand {
+        let guard = socks5_state_cell().lock();
+        if let Some(ref state) = *guard {
+            let user_domain = CFPROXY.read().user_domain.clone();
+            socks5::trigger_warm_socks5_pool_prime(user_domain, state.cancel_tasks.clone());
+        }
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn EmergencyKillAllSockets() {
     reset_network_sockets_for_reason("emergency kill all sockets");
 }
@@ -1128,14 +1175,25 @@ pub unsafe extern "C" fn SetCfProxyCacheDir(c_cache_dir: *const c_char) {
 
 #[no_mangle]
 pub unsafe extern "C" fn SetCfProxyConfig(enabled: c_int, c_user_domain: *const c_char) {
+    let want_enabled = enabled != 0;
     let user_domain = cstr_to_string(c_user_domain);
-    let _is_cdn = user_domain.trim().is_empty() && (enabled != 0);
+    let trimmed_domain = user_domain.trim().to_string();
+    let unchanged = {
+        let cfg = CFPROXY.read();
+        CFPROXY_ENABLED.load(Ordering::Relaxed) == want_enabled
+            && cfg.user_domain.trim() == trimmed_domain.as_str()
+            && cfg.active.trim() == trimmed_domain.as_str()
+    };
+    if unchanged {
+        return;
+    }
+    let _is_cdn = trimmed_domain.is_empty() && want_enabled;
     generation_guard::change_config(|| {
-        CFPROXY_ENABLED.store(enabled != 0, Ordering::Relaxed);
+        CFPROXY_ENABLED.store(want_enabled, Ordering::Relaxed);
         *LAST_SOCKS5_WORKER.write() = String::new();
         let mut cfg = CFPROXY.write();
-        cfg.user_domain = user_domain.clone();
-        cfg.active = user_domain;
+        cfg.user_domain = trimmed_domain.clone();
+        cfg.active = trimmed_domain;
     });
 
     let pool_opt = mtproto_state_cell().lock().as_ref().map(|s| s.pool.clone());
@@ -1144,7 +1202,7 @@ pub unsafe extern "C" fn SetCfProxyConfig(enabled: c_int, c_user_domain: *const 
         let rt = runtime();
         rt.spawn(async move {
             pool.reset().await;
-            if enabled != 0 {
+            if want_enabled {
                 pool.prewarm(&dc_opt).await;
             }
         });
@@ -2543,7 +2601,15 @@ mod jni_bridge {
         _env: JNIEnv,
         _class: JClass,
     ) {
-        ResetNetworkSockets();
+        SoftHandoverReconnect();
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_org_telegram_messenger_mirrly_MirrlyEngineController_nativeSuspendNetworkSockets(
+        _env: JNIEnv,
+        _class: JClass,
+    ) {
+        SuspendNetworkSockets();
     }
 
     #[no_mangle]
@@ -2617,6 +2683,31 @@ mod jni_bridge {
             SuspendNetworkSockets();
         }
         gen as JLong
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_org_telegram_messenger_mirrly_MirrlyEngineController_nativeSetNetworkProfileJson(
+        env: JNIEnv,
+        _class: JClass,
+        j_json: JString,
+    ) -> JInt {
+        if j_json.is_null() {
+            return -1;
+        }
+        let json = jni_get_string(env, j_json);
+        let c_json = match std::ffi::CString::new(json) {
+            Ok(s) => s,
+            Err(_) => return -1,
+        };
+        SetNetworkProfileJson(c_json.as_ptr())
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_org_telegram_messenger_mirrly_MirrlyEngineController_nativeWarmupWsPool(
+        _env: JNIEnv,
+        _class: JClass,
+    ) {
+        WarmupWsPool();
     }
 
     #[no_mangle]

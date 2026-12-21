@@ -221,7 +221,7 @@ pub struct CalibratedProfile {
 impl Default for CalibratedProfile {
     fn default() -> Self {
         Self {
-            schema_version: 2,
+            schema_version: 3,
             network_key: "default".to_string(),
             local_mode: "socks5".to_string(),
             ip_family_preference: "DUAL_STACK".to_string(),
@@ -441,6 +441,9 @@ pub fn lookup_cached_profile(network_key: &str, local_mode: &str) -> Option<Cali
     let now = now_epoch_ms();
     let store = CACHE_STORE.read();
     let entry = store.entries.get(&key)?;
+    if entry.schema_version < 3 || entry.partial_timeout || (!entry.chats_ok && !entry.media_ok) {
+        return None;
+    }
     if entry.updated_at_ms > 0 && now.saturating_sub(entry.updated_at_ms) > CACHE_TTL_MS {
         return None;
     }
@@ -525,15 +528,15 @@ pub fn apply_calibrated_profile(profile: &CalibratedProfile) {
     net_prof.ip_family_preference = profile.ip_family_preference.clone();
     net_prof.happy_eyeballs_delay_ms = profile.happy_eyeballs_delay_ms;
     net_prof.websocket_keep_alive_seconds = profile.websocket_keep_alive_seconds.clamp(15, 120);
-    if profile.cellular_profile {
-        if crate::config::MOBILE_NETWORK.load(Ordering::Relaxed) {
-            net_prof.cellular = true;
-            net_prof.metered = true;
-            net_prof.transport = "CELLULAR".to_string();
-        } else {
-            // Preserve genuine Wi-Fi / Ethernet transport on host while applying congestion shaping.
-            net_prof.congested = true;
-        }
+    if profile.cellular_profile && crate::config::MOBILE_NETWORK.load(Ordering::Relaxed) {
+        net_prof.cellular = true;
+        net_prof.metered = true;
+        net_prof.transport = "CELLULAR".to_string();
+        net_prof.congested = false;
+    } else {
+        // Never leave sticky congested=true on healthy Wi-Fi / Ethernet routes.
+        net_prof.congested = profile.tspu_16kb_detected
+            || (profile.goodput_kbps > 0 && profile.goodput_kbps < 500);
     }
     crate::network_profile::apply_profile(net_prof);
 }
@@ -1026,6 +1029,7 @@ static STALL_16KB_TRACKER: Lazy<Mutex<NatDropState>> = Lazy::new(|| {
 struct PlaneHealthState {
     generation: u64,
     last_online_fingerprint: String,
+    last_host_network_key: String,
     chats_seen_success: bool,
     media_seen_success: bool,
     last_chat_success_ms: u64,
@@ -1043,6 +1047,7 @@ static PLANE_HEALTH: Lazy<Mutex<PlaneHealthState>> = Lazy::new(|| {
     Mutex::new(PlaneHealthState {
         generation: 1,
         last_online_fingerprint: String::new(),
+        last_host_network_key: String::new(),
         chats_seen_success: false,
         media_seen_success: false,
         last_chat_success_ms: 0,
@@ -1154,6 +1159,7 @@ enum RouteTransitionAction {
 }
 
 fn reset_plane_health_for_handover(ph: &mut PlaneHealthState) {
+    ph.last_host_network_key.clear();
     ph.chats_seen_success = false;
     ph.media_seen_success = false;
     ph.last_chat_success_ms = 0;
@@ -1273,8 +1279,8 @@ pub fn maybe_detect_native_network_change(local_mode: &str) {
                 crate::cfproxy::reset_global_uplink_backoff();
                 crate::cfproxy::clear_all_recovery_cooldowns();
             }
-            // Respect explicit host network generation handovers within the last 3s.
-            if now.saturating_sub(LAST_HOST_GEN_CHANGE_MS.load(Ordering::Acquire)) < 3_000 {
+            // Respect explicit host network generation handovers within the last 1.5s.
+            if now.saturating_sub(LAST_HOST_GEN_CHANGE_MS.load(Ordering::Acquire)) < 1_500 {
                 return;
             }
             crate::linfo!(
@@ -1451,7 +1457,9 @@ pub(crate) fn record_plane_outcome_at(
                         ph.snapshot.chats_consecutive_fails = 0;
                         ph.snapshot.media_consecutive_fails = 0;
                         ph.recalibration_in_flight = true;
-                        let key = if ph.snapshot.route_fingerprint.is_empty()
+                        let key = if !ph.last_host_network_key.is_empty() {
+                            ph.last_host_network_key.clone()
+                        } else if ph.snapshot.route_fingerprint.is_empty()
                             || ph.snapshot.route_fingerprint == "offline"
                         {
                             "default".to_string()
@@ -2865,7 +2873,8 @@ async fn run_calibration_pipeline(
     };
     let is_mobile_env = crate::config::MOBILE_NETWORK.load(Ordering::Relaxed);
     let high_jitter_or_rtt = ip_jitter >= 35 || avg_rtt >= 180 || media_slow_or_failed;
-    let enable_cellular = is_mobile_env || high_jitter_or_rtt;
+    let enable_cellular = is_mobile_env;
+    let constrained_shaping = is_mobile_env || high_jitter_or_rtt;
 
     let mut ru_ok = 0u32;
     if alive_rtts.is_empty() || !matrix_found {
@@ -2895,7 +2904,7 @@ async fn run_calibration_pipeline(
     } else {
         (0, 0, crate::config::DEFAULT_MAX_SOCKET_BUFFER)
     };
-    let chosen_mss = if enable_cellular {
+    let chosen_mss = if constrained_shaping {
         1240
     } else if avg_rtt > 200 || ip_jitter > 50 {
         1360
@@ -2903,9 +2912,9 @@ async fn run_calibration_pipeline(
         0
     };
     let chosen_pool_size = if is_mobile_env { 2 } else if measured_goodput_kbps >= 15_000 { 4 } else { 3 };
-    let chosen_zombie_max_age = if enable_cellular { 22 } else { 45 };
+    let chosen_zombie_max_age = if constrained_shaping { 22 } else { 45 };
     // Keep cellular active keep-alive at 45s (aligned with HeartbeatPolicy); QoS scaling happens dynamically at runtime.
-    let chosen_keep_alive = if enable_cellular { 45 } else { 60 };
+    let chosen_keep_alive = if constrained_shaping { 45 } else { 60 };
     let chosen_socks5_opt = !media_slow_or_failed && !detected_16kb;
 
     let mut pins = Vec::new();
@@ -3094,7 +3103,17 @@ async fn run_calibration_pipeline(
         ph.recalibration_in_flight = false;
     }
     apply_calibrated_profile(&final_profile);
-    save_cached_profile(final_profile.clone());
+    if matrix_found && (final_profile.chats_ok || final_profile.media_ok) {
+        save_cached_profile(final_profile.clone());
+    } else {
+        crate::lwarn!(
+            "[AutoPilot] Skipping 7-day cache write for transient/unverified profile key={} matrix_found={} chats_ok={} media_ok={}",
+            final_profile.network_key,
+            matrix_found,
+            final_profile.chats_ok,
+            final_profile.media_ok
+        );
+    }
     finish_run_status(run_id, "completed", "done", 100, Some(final_profile), "");
 }
 
@@ -3241,6 +3260,9 @@ pub fn start_auto_calibration(
         timeout_ms.clamp(MIN_CALIBRATION_TIMEOUT_MS, MAX_CALIBRATION_TIMEOUT_MS)
     };
     let generation = crate::generation_guard::current_network();
+    if !clean_key.starts_with("route:") && clean_key != "default" {
+        PLANE_HEALTH.lock().last_host_network_key = clean_key.clone();
+    }
 
     if !force_recalibrate {
         if let Some(cached) = lookup_cached_profile(&clean_key, &clean_mode) {
@@ -3370,7 +3392,10 @@ pub fn start_auto_calibration(
                 partial.network_key
             );
             apply_calibrated_profile(&partial);
-            save_cached_profile(partial.clone());
+            crate::linfo!(
+                "[AutoPilot] Skipping 7-day cache write for timed-out partial profile key={}",
+                partial.network_key
+            );
             finish_run_status(
                 run_id,
                 "timed_out_partial_started",
@@ -3406,7 +3431,7 @@ pub fn maybe_auto_bootstrap_calibration(rt_handle: &Handle, local_mode: &str) {
     let mode_owned = normalize_local_mode(local_mode).to_string();
     let gen_at_start = crate::generation_guard::current_network();
     rt_handle.spawn(async move {
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        tokio::time::sleep(Duration::from_millis(1200)).await;
         if get_auto_pilot_mode() != AUTOPILOT_MODE_FULL_AUTO
             || !CFPROXY_ENABLED.load(Ordering::Relaxed)
             || crate::network_profile::is_network_offline()
@@ -3500,6 +3525,7 @@ mod tests {
             network_key: "wifi-home-1".to_string(),
             local_mode: "socks5".to_string(),
             ip_family_preference: "IPV4_ONLY".to_string(),
+            chats_ok: true,
             updated_at_ms: now_epoch_ms(),
             ..CalibratedProfile::default()
         };
@@ -3776,6 +3802,7 @@ mod tests {
             heat_rate_tenths_per_min: 28,
             adaptive_qos_trigger_reason: "thermal_severe".to_string(),
             websocket_keep_alive_seconds: 45,
+            chats_ok: true,
             updated_at_ms: now_epoch_ms(),
             ..CalibratedProfile::default()
         };
@@ -4043,6 +4070,7 @@ mod tests {
         let mut ph = PlaneHealthState {
             generation: 1,
             last_online_fingerprint: String::new(),
+            last_host_network_key: String::new(),
             chats_seen_success: true,
             media_seen_success: false,
             last_chat_success_ms: 1000,
@@ -4119,5 +4147,88 @@ mod tests {
         } else {
             assert_eq!(fp, "offline");
         }
+    }
+
+    #[test]
+    fn cache_evicts_legacy_partial_and_unverified_profiles_and_clears_sticky_congested() {
+        let _lock = AUTOPILOT_TEST_LOCK.lock();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mirrly_ap_evict_test_{}",
+            now_epoch_ms()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let prev_dir = {
+            let mut cfg = CFPROXY.write();
+            let p = cfg.cache_dir.clone();
+            cfg.cache_dir = tmp_dir.to_string_lossy().to_string();
+            p
+        };
+        CACHE_LOADED.store(false, Ordering::Release);
+        reset_calibration_cache();
+
+        // Legacy v2 cache entry must be evicted automatically.
+        let legacy = CalibratedProfile {
+            schema_version: 2,
+            network_key: "wifi-legacy".to_string(),
+            local_mode: "socks5".to_string(),
+            chats_ok: true,
+            updated_at_ms: now_epoch_ms(),
+            ..CalibratedProfile::default()
+        };
+        save_cached_profile(legacy);
+        assert!(lookup_cached_profile("wifi-legacy", "socks5").is_none());
+
+        // Partial timeout entry must be evicted.
+        let partial = CalibratedProfile {
+            schema_version: 3,
+            network_key: "wifi-partial".to_string(),
+            local_mode: "socks5".to_string(),
+            chats_ok: true,
+            partial_timeout: true,
+            updated_at_ms: now_epoch_ms(),
+            ..CalibratedProfile::default()
+        };
+        save_cached_profile(partial);
+        assert!(lookup_cached_profile("wifi-partial", "socks5").is_none());
+
+        // Zero-alive fallback entry (e.g. HTTP/80 during transient drop) must be evicted.
+        let unverified = CalibratedProfile {
+            schema_version: 3,
+            network_key: "wifi-dead".to_string(),
+            local_mode: "socks5".to_string(),
+            chats_ok: false,
+            media_ok: false,
+            updated_at_ms: now_epoch_ms(),
+            ..CalibratedProfile::default()
+        };
+        save_cached_profile(unverified);
+        assert!(lookup_cached_profile("wifi-dead", "socks5").is_none());
+
+        // Healthy Wi-Fi profile clears any previously sticky congested=true flag.
+        let mut sticky = crate::network_profile::get_profile();
+        sticky.cellular = false;
+        sticky.wifi = true;
+        sticky.transport = "WIFI".to_string();
+        sticky.congested = true;
+        crate::network_profile::apply_profile(sticky);
+        crate::config::MOBILE_NETWORK.store(false, Ordering::Relaxed);
+
+        let clean_wifi = CalibratedProfile {
+            schema_version: 3,
+            network_key: "wifi-clean".to_string(),
+            local_mode: "socks5".to_string(),
+            chats_ok: true,
+            cellular_profile: false,
+            tspu_16kb_detected: false,
+            goodput_kbps: 12_000,
+            updated_at_ms: now_epoch_ms(),
+            ..CalibratedProfile::default()
+        };
+        apply_calibrated_profile(&clean_wifi);
+        assert!(!crate::network_profile::get_profile().congested);
+
+        reset_calibration_cache();
+        CFPROXY.write().cache_dir = prev_dir;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

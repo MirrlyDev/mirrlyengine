@@ -16,7 +16,7 @@ use mirrlyengine::{
     CancelAutoCalibration, GetAutoCalibrationStatusJson, ResetAutoCalibrationCache, GetTcpMss,
     GetDialBudgetStatsJson, GetDohMode, SetBatteryQoSLevel, GetBatteryQoSLevel, SetDevicePowerTelemetry, SetAutoPilotMode,
     GetAutoPilotMode, GetEngineSettingsSchemaJson, GetEngineSettingsJson,
-    ApplyEngineSettingsJson,
+    ApplyEngineSettingsJson, SetCfProxyConfig, SoftHandoverReconnect,
 };
 use parking_lot::Mutex;
 use std::ffi::{CStr, CString};
@@ -986,4 +986,39 @@ async fn blocking_ffi_probers_do_not_panic_inside_tokio_runtime() {
     let ping_val: serde_json::Value =
         serde_json::from_str(&ping_str).expect("valid PingHost JSON");
     assert_eq!(ping_val["success"], true);
+}
+
+#[test]
+fn set_cf_proxy_config_is_idempotent_and_soft_handover_reconnect_is_safe() {
+    let _lock = FFI_TEST_LOCK.lock();
+
+    let prev_enabled = mirrlyengine::config::CFPROXY_ENABLED.load(Ordering::Relaxed);
+    let prev_domain = mirrlyengine::config::CFPROXY.read().user_domain.clone();
+
+    let dom_a = CString::new("worker-a.example.workers.dev").unwrap();
+    let dom_b = CString::new("worker-b.example.workers.dev").unwrap();
+    let restore_dom = CString::new(prev_domain).unwrap();
+
+    unsafe { SetCfProxyConfig(1, dom_a.as_ptr()) };
+    let stamp_after_first = mirrlyengine::generation_guard::snapshot().config;
+
+    // Repeating identical config must NOT bump config generation or reset active pools.
+    unsafe { SetCfProxyConfig(1, dom_a.as_ptr()) };
+    assert_eq!(
+        mirrlyengine::generation_guard::snapshot().config,
+        stamp_after_first,
+        "identical SetCfProxyConfig must be a no-op"
+    );
+
+    // Changing domain MUST bump config generation.
+    unsafe { SetCfProxyConfig(1, dom_b.as_ptr()) };
+    assert!(
+        mirrlyengine::generation_guard::snapshot().config > stamp_after_first,
+        "changed SetCfProxyConfig must bump config generation"
+    );
+
+    // SoftHandoverReconnect runs cleanly without panicking.
+    SoftHandoverReconnect();
+
+    unsafe { SetCfProxyConfig(i32::from(prev_enabled), restore_dom.as_ptr()) };
 }

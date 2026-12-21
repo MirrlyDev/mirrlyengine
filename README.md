@@ -12,10 +12,10 @@
 
 <br/>
 
-[![CI](https://github.com/joycecurcirt539-dot/mirrlyengine/actions/workflows/ci.yml/badge.svg)](https://github.com/joycecurcirt539-dot/mirrlyengine/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/badge/Релиз-v6.0.0-1E293B?logo=github&logoColor=00E676)](https://github.com/joycecurcirt539-dot/mirrlyengine/releases)
-[![Downloads](https://img.shields.io/github/downloads/joycecurcirt539-dot/mirrlyengine/total?color=1E293B&logo=github&logoColor=0088CC)](https://github.com/joycecurcirt539-dot/mirrlyengine/releases)
-[![Stars](https://img.shields.io/github/stars/joycecurcirt539-dot/mirrlyengine?color=1E293B&logo=github&logoColor=F5A623)](https://github.com/joycecurcirt539-dot/mirrlyengine/stargazers)
+[![CI](https://github.com/MirrlyDev/mirrlyengine/actions/workflows/ci.yml/badge.svg)](https://github.com/MirrlyDev/mirrlyengine/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/badge/Релиз-v6.1.0-1E293B?logo=github&logoColor=00E676)](https://github.com/MirrlyDev/mirrlyengine/releases)
+[![Downloads](https://img.shields.io/github/downloads/MirrlyDev/mirrlyengine/total?color=1E293B&logo=github&logoColor=0088CC)](https://github.com/MirrlyDev/mirrlyengine/releases)
+[![Stars](https://img.shields.io/github/stars/MirrlyDev/mirrlyengine?color=1E293B&logo=github&logoColor=F5A623)](https://github.com/MirrlyDev/mirrlyengine/stargazers)
 <br/>
 [![Rust](https://img.shields.io/badge/Ядро-Rust_Tokio-1E293B?logo=rust&logoColor=DEA584)](src/lib.rs)
 [![Windows](https://img.shields.io/badge/Desktop-Windows-1E293B?logo=windows&logoColor=0078D6)](#2-поддерживаемые-платформы-и-форматы-поставки)
@@ -27,14 +27,14 @@
 [![SOCKS5](https://img.shields.io/badge/Протокол-SOCKS5_RFC_1928_%2F_1929-1E293B)](#3-протоколы-и-обработка-трафика)
 [![MTProto](https://img.shields.io/badge/Протокол-MTProto_Obfuscated2_%2F_FakeTLS-1E293B?logo=telegram&logoColor=26A5E4)](#3-протоколы-и-обработка-трафика)
 [![Cloudflare](https://img.shields.io/badge/Cloudflare-Anycast_%26_Workers_%2F_H2-1E293B?logo=cloudflare&logoColor=F38020)](#4-архитектура-и-модули-ядра)
-[![FFI](https://img.shields.io/badge/ABI-101_C--FFI_%7C_65_JNI-1E293B)](#5-справочник-c-ffi-и-jni-интерфейса)
+[![FFI](https://img.shields.io/badge/ABI-102_C--FFI_%7C_68_JNI-1E293B)](#5-справочник-c-ffi-и-jni-интерфейса)
 <br/>
 [![Telegram](https://img.shields.io/badge/Telegram-@WhyOKyHb-1E293B?logo=telegram&logoColor=26A5E4)](https://t.me/WhyOKyHb)
-[![MirrlyGram](https://img.shields.io/badge/Клиент-MirrlyGram-1E293B?logo=github&logoColor=38BDF8)](https://github.com/joycecurcirt539-dot/MirrlyGram)
-[![Mirrly TG Proxy](https://img.shields.io/badge/Прокси-Mirrly_TG_Proxy-1E293B?logo=github&logoColor=38BDF8)](https://github.com/joycecurcirt539-dot/Mirrly-TG-Proxy)
+[![MirrlyGram](https://img.shields.io/badge/Клиент-MirrlyGram-1E293B?logo=github&logoColor=38BDF8)](https://github.com/MirrlyDev/MirrlyGram)
+[![Mirrly TG Proxy](https://img.shields.io/badge/Прокси-Mirrly_TG_Proxy-1E293B?logo=github&logoColor=38BDF8)](https://github.com/MirrlyDev/Mirrly-TG-Proxy)
 [![License](https://img.shields.io/badge/GPLv3-1E293B)](LICENSE)
 
-*Единое сетевое ядро маршрутизации трафика Telegram без системного VPN. Выпуск **MirrlyEngine V6 (`v6.0.0`)** повышает стабильность, снижает энергопотребление и задержки: двойной локальный слушатель `127.0.0.1` + `[::1]`, потокобезопасные синхронные C-FFI проберы, мультиплексирование `HTTP/2 /api`, автономный 3-режимный `AutoPilot` и адаптивный тепловой QoS `0`/`1`/`2` с нулевыми пробуждениями в простое.*
+*Единое сетевое ядро маршрутизации трафика Telegram без системного VPN. Выпуск **MirrlyEngine v6.1.0** устраняет сбои переподключения при смене сети и гонки `AutoPilot`: добавляет неразрушающий `SoftHandoverReconnect` (сохраняет активные сессии, DoH-кэш и рейтинг балансировщика), делает `SetCfProxyConfig` идемпотентным, защищает 7-дневный кэш калибровки от временных сбоев/HTTP 80 и отделяет эвристику высокого джиттера от флага `cellular_profile`.*
 
 ---
 
@@ -90,7 +90,7 @@
 **`mirrlyengine`** — единый канонический репозиторий нативного прокси-ядра экосистемы Mirrly на базе `Tokio`, `rustls 0.23`, `ring 0.17` и `h2 0.4`.
 
 Клиентские приложения (`Mirrly TG Proxy`, `MirrlyGram`, `Mirrly Proxy` для Windows и будущие клиенты под Linux/macOS/iOS) не дублируют исходный код движка:
-* Мобильные и бинарные клиенты подключают скомпилированные артефакты (`libmirrlyengine.so`, `mirrlyengine.dll`, `libmirrlyengine.dylib`, `libmirrlyengine.a`, `MirrlyEngine.xcframework`) через единый C-заголовок [include/mirrlyengine.h](include/mirrlyengine.h) (`101` функция `C-FFI`) или JNI-мост `MirrlyEngineController` (`65` функций `JNI`).
+* Мобильные и бинарные клиенты подключают скомпилированные артефакты (`libmirrlyengine.so`, `mirrlyengine.dll`, `libmirrlyengine.dylib`, `libmirrlyengine.a`, `MirrlyEngine.xcframework`) через единый C-заголовок [include/mirrlyengine.h](include/mirrlyengine.h) (`102` функции `C-FFI`) или JNI-мост `MirrlyEngineController` (`68` функций `JNI`).
 * Rust-клиент `Mirrly Proxy` для Windows подключает этот репозиторий напрямую как `rlib`-зависимость в Cargo workspace.
 
 ### Основные подсистемы
@@ -109,7 +109,7 @@
   * Настраиваемое разрезание `ClientHello` (`sni_mid`, `byte_2`, `byte_5`, `multisplit`, задержка `delay_ms`, `record_fragment`), TLS 1.3 `TLSInnerPlaintext` AEAD padding (`PaddedTls13AeadAlgorithm`), браузерные профили TLS (`chrome`, `firefox`, `safari`, `ios`, `randomized`), управление `TCP_MSS` (`SetTcpMss`) и `TCP_NODELAY`, выбор DoH-резолвера (`auto`, `system_only`, `yandex`, `adguard`, `cloudflare_clean`, `comss`) и ограничение возраста сокетов в пуле (`SetZombiePoolMaxAgeSecs`).
   * Тепловой и батарейный QoS уровней `0`/`1`/`2` (`SetBatteryQoSLevel`, `SetDevicePowerTelemetry`) с неблокирующим чтением `sysfs` на Android/Linux при отсутствии телеметрии от хоста.
 * **Встроенный бенчмарк-стенд и симулятор операторов (`src/bench/*`)**:
-  * Полностью изолированные прогоны внутри процесса (без влияния на рабочий `STATS`) через C-FFI/JNI (`StartEngineBenchmark`) и библиотечный модуль `mirrlyengine::bench` (`feature = "bench-cli"`, используется в репозитории [MirrlyBench](https://github.com/joycecurcirt539-dot/MirrlyBench) для Android и ПК CLI).
+  * Полностью изолированные прогоны внутри процесса (без влияния на рабочий `STATS`) через C-FFI/JNI (`StartEngineBenchmark`) и библиотечный модуль `mirrlyengine::bench` (`feature = "bench-cli"`, используется в репозитории [MirrlyBench](https://github.com/MirrlyDev/MirrlyBench) для Android и ПК CLI).
 
 ---
 
@@ -251,7 +251,7 @@ flowchart TD
 | [src/generation_guard.rs](src/generation_guard.rs) | Атомарные счётчики поколений сети (`NETWORK_GENERATION`) и конфигурации (`CONFIG_GENERATION`) для отсечения устаревших задач. |
 | [src/tls_observability.rs](src/tls_observability.rs) | Метрики TLS-рукопожатий (доля возобновлённых сессий, минимальное/среднее/максимальное время, ошибки). |
 | [src/prober.rs](src/prober.rs) | Нативные проберы: TCP-пинг (`PingHost`), проверка воркера (`PingWorker`) и проверка транспорта (`ProbeTransportHealth`). |
-| [src/bench/](src/bench/mod.rs) | Изолированный бенчмарк-стенд (фича `bench-runner`), симулятор операторов РФ (`carrier_sim.rs`), тест энерговыживаемости (`energy_survival.rs`) и внешний драйвер бинарников (`external_engine.rs`, `bin_harness.rs`, фича `bench-cli` для [MirrlyBench](https://github.com/joycecurcirt539-dot/MirrlyBench)). |
+| [src/bench/](src/bench/mod.rs) | Изолированный бенчмарк-стенд (фича `bench-runner`), симулятор операторов РФ (`carrier_sim.rs`), тест энерговыживаемости (`energy_survival.rs`) и внешний драйвер бинарников (`external_engine.rs`, `bin_harness.rs`, фича `bench-cli` для [MirrlyBench](https://github.com/MirrlyDev/MirrlyBench)). |
 
 ---
 
@@ -288,7 +288,7 @@ flowchart TD
 
 ## 6. Изолированный бенчмарк и симулятор мобильных сетей (`mirrlyengine::bench`)
 
-Модуль `src/bench/` (включается фичей `bench-runner`, а расширенный драйвер внешних бинарников — фичей `bench-cli`) позволяет запускать диагностику внутри клиентского приложения через `StartEngineBenchmark`, а также служит библиотечной основой для отдельного проекта [MirrlyBench](https://github.com/joycecurcirt539-dot/MirrlyBench) (Android-приложение + ПК CLI `mirrlybench` и HTML-просмотрщик отчётов). Внутренние прогоны полностью изолированы от глобального `STATS` и рабочих слушателей движка.
+Модуль `src/bench/` (включается фичей `bench-runner`, а расширенный драйвер внешних бинарников — фичей `bench-cli`) позволяет запускать диагностику внутри клиентского приложения через `StartEngineBenchmark`, а также служит библиотечной основой для отдельного проекта [MirrlyBench](https://github.com/MirrlyDev/MirrlyBench) (Android-приложение + ПК CLI `mirrlybench` и HTML-просмотрщик отчётов). Внутренние прогоны полностью изолированы от глобального `STATS` и рабочих слушателей движка.
 
 ### Поддерживаемые сценарии и драйверы
 * **Синтетические и энерготесты**: `quick`, `ab_compare`, `energy_soak`, `energy_survival` (проверка 4 доменов Flowseal, переходов Screen OFF/ON и уровней QoS `0`/`1`/`2`), `proxy_thermal_audit`, `gauntlet`, `offline_battery`, `full`.
@@ -296,7 +296,7 @@ flowchart TD
   * Режимы `ru_carriers` (локальный симулятор) и `ru_carriers_live` (через живую сеть) моделируют 6 профилей: `ru_mts`, `ru_megafon`, `ru_yota`, `ru_beeline`, `ru_t2`, `ru_metro_edge`, а также интерактивный локальный релей поверх Wi-Fi.
 * **Чёрноящичный драйвер бинарников и движков (`bin_harness.rs`, `external_engine.rs`)**:
   * Запуск и A/B-сравнение скомпилированных `.dll` / `.so` / `.dylib` или сторонних прокси (`mirrly-so`, `tg-ws-proxy`, `mtg`, `telemt`, `cmd`, `attach`) в изолированном дочернем процессе по протоколам `socks5`, `socks5-live`, `mtproto`, `mtproto-faketls`, `mtproto-live`, `live-socks5`, `live-mtproto`.
-* **Визуализация и CLI**: сам CLI-раннер `mirrlybench` и интерактивный HTML-просмотрщик отчётов вынесены в репозиторий [MirrlyBench](https://github.com/joycecurcirt539-dot/MirrlyBench) (`desktop/`).
+* **Визуализация и CLI**: сам CLI-раннер `mirrlybench` и интерактивный HTML-просмотрщик отчётов вынесены в репозиторий [MirrlyBench](https://github.com/MirrlyDev/MirrlyBench) (`desktop/`).
 
 ### Результаты замеров `MirrlyEngine V6` (`v6.0.0`)
 
@@ -442,10 +442,10 @@ xcodebuild -create-xcframework \
 
 ## 9. Экосистема и ссылки
 
-* **[Mirrly TG Proxy](https://github.com/joycecurcirt539-dot/Mirrly-TG-Proxy)**: Android-клиент локального прокси (`MTProto` / `SOCKS5` на базе `libmirrlyengine.so` через JNA) и системного VPN.
-* **[MirrlyGram](https://github.com/joycecurcirt539-dot/MirrlyGram)**: модифицированный клиент Telegram для Android со встроенным `libmirrlyengine.so` (через JNI-мост `MirrlyEngineController`).
+* **[Mirrly TG Proxy](https://github.com/MirrlyDev/Mirrly-TG-Proxy)**: Android-клиент локального прокси (`MTProto` / `SOCKS5` на базе `libmirrlyengine.so` через JNA) и системного VPN.
+* **[MirrlyGram](https://github.com/MirrlyDev/MirrlyGram)**: модифицированный клиент Telegram для Android со встроенным `libmirrlyengine.so` (через JNI-мост `MirrlyEngineController`).
 * **Mirrly Proxy (Windows Desktop)**: десктопный клиент на базе Rust/Tauri, подключающий `mirrlyengine` как прямую `rlib`-зависимость.
-* **[MirrlyBench](https://github.com/joycecurcirt539-dot/MirrlyBench)**: бенчмарк для Android и ПК (`desktop/`, `mirrlybench` CLI и HTML-отчёты), использующий `mirrlyengine` (`feature = "bench-cli"`).
+* **[MirrlyBench](https://github.com/MirrlyDev/MirrlyBench)**: бенчмарк для Android и ПК (`desktop/`, `mirrlybench` CLI и HTML-отчёты), использующий `mirrlyengine` (`feature = "bench-cli"`).
 * **[Flowseal](https://github.com/Flowseal)**: автор концепции маршрутизации трафика Telegram через Anycast CDN и WebSocket-сессии Cloudflare (`tg-ws-proxy`).
 * **Официальный Telegram-канал**: [@WhyOKyHb](https://t.me/WhyOKyHb) (новости разработки и релизы).
 
@@ -453,10 +453,10 @@ xcodebuild -create-xcframework \
 
 ## Динамика звёзд
 
-<a href="https://www.star-history.com/?repos=joycecurcirt539-dot%2Fmirrlyengine&type=timeline&logscale=&releases=&legend=top-right">
+<a href="https://www.star-history.com/?repos=MirrlyDev%2Fmirrlyengine&type=timeline&logscale=&releases=&legend=top-right">
  <picture>
-   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=joycecurcirt539-dot/mirrlyengine&type=timeline&theme=dark&logscale&legend=top-left" />
-   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=joycecurcirt539-dot/mirrlyengine&type=timeline&theme=light&logscale&legend=top-left" />
-   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=joycecurcirt539-dot/mirrlyengine&type=timeline&logscale&legend=top-left" />
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=MirrlyDev/mirrlyengine&type=timeline&theme=dark&logscale&legend=top-left" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=MirrlyDev/mirrlyengine&type=timeline&theme=light&logscale&legend=top-left" />
+   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=MirrlyDev/mirrlyengine&type=timeline&logscale&legend=top-left" />
  </picture>
 </a>

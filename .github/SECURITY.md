@@ -3,7 +3,7 @@
 Do not disclose potential vulnerabilities in public issues or pull requests.
 
 ## Reporting a Vulnerability
-- Recommended: [GitHub Security Advisories](https://github.com/joycecurcirt539-dot/mirrlyengine/security/advisories)
+- Recommended: [GitHub Security Advisories](https://github.com/MirrlyDev/mirrlyengine/security/advisories)
 - Email: `rbmkagressive@gmail.com`
 
 Include:

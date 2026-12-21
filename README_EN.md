@@ -12,18 +12,18 @@
 
 <br/>
 
-[![CI](https://github.com/joycecurcirt539-dot/mirrlyengine/actions/workflows/ci.yml/badge.svg)](https://github.com/joycecurcirt539-dot/mirrlyengine/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/badge/Release-v6.0.0-1E293B?logo=github&logoColor=00E676)](https://github.com/joycecurcirt539-dot/mirrlyengine/releases)
-[![Downloads](https://img.shields.io/github/downloads/joycecurcirt539-dot/mirrlyengine/total?color=1E293B&logo=github&logoColor=0088CC)](https://github.com/joycecurcirt539-dot/mirrlyengine/releases)
-[![Stars](https://img.shields.io/github/stars/joycecurcirt539-dot/mirrlyengine?color=1E293B&logo=github&logoColor=F5A623)](https://github.com/joycecurcirt539-dot/mirrlyengine/stargazers)
+[![CI](https://github.com/MirrlyDev/mirrlyengine/actions/workflows/ci.yml/badge.svg)](https://github.com/MirrlyDev/mirrlyengine/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/badge/Release-v6.1.0-1E293B?logo=github&logoColor=00E676)](https://github.com/MirrlyDev/mirrlyengine/releases)
+[![Downloads](https://img.shields.io/github/downloads/MirrlyDev/mirrlyengine/total?color=1E293B&logo=github&logoColor=0088CC)](https://github.com/MirrlyDev/mirrlyengine/releases)
+[![Stars](https://img.shields.io/github/stars/MirrlyDev/mirrlyengine?color=1E293B&logo=github&logoColor=F5A623)](https://github.com/MirrlyDev/mirrlyengine/stargazers)
 <br/>
 [![Rust](https://img.shields.io/badge/Core-Rust_Tokio-1E293B?logo=rust&logoColor=DEA584)](src/lib.rs)
 [![Platforms](https://img.shields.io/badge/Platforms-Win_%7C_Linux_%7C_macOS_%7C_iOS_%7C_Android-1E293B)](#2-supported-platforms-and-packaging)
-[![FFI](https://img.shields.io/badge/ABI-101_C--FFI_%7C_65_JNI-1E293B)](#5-c-ffi-and-jni-reference)
+[![FFI](https://img.shields.io/badge/ABI-102_C--FFI_%7C_68_JNI-1E293B)](#5-c-ffi-and-jni-reference)
 [![Telegram](https://img.shields.io/badge/Telegram-@WhyOKyHb-1E293B?logo=telegram&logoColor=26A5E4)](https://t.me/WhyOKyHb)
 [![License](https://img.shields.io/badge/GPLv3-1E293B)](LICENSE)
 
-*Single proxy routing core for Telegram traffic without a system-wide VPN. **MirrlyEngine V6 (`v6.0.0`)** improves stability, cuts idle power and CPU overhead, and reduces latency: dual `127.0.0.1` + `[::1]` loopback listeners, Tokio-safe synchronous C-FFI probers, multiplexed `HTTP/2 /api`, 3-mode `AutoPilot`, and adaptive thermal QoS `0`/`1`/`2` with zero standby wakeups.*
+*Single proxy routing core for Telegram traffic without a system-wide VPN. **MirrlyEngine v6.1.0** fixes handover reconnect drops and `AutoPilot` races: adds non-destructive `SoftHandoverReconnect` (preserves active sessions, DoH cache, and balancer ranking), makes `SetCfProxyConfig` idempotent, prevents transient failures and HTTP/80 fallbacks from poisoning the 7-day calibration cache, and decouples high-jitter shaping from `cellular_profile`.*
 
 ---
 
@@ -194,7 +194,7 @@ flowchart TD
 
 ## 6. Benchmark Module (`mirrlyengine::bench`)
 
-`src/bench/` (enabled by `bench-runner`, extended black-box driver by `bench-cli`) exposes in-process benchmarks (`StartEngineBenchmark`, `GetEngineBenchmarkStatusJson`, `StopEngineBenchmark`) completely isolated from global `STATS`. It powers both the mobile app and desktop CLI/HTML viewer in [MirrlyBench](https://github.com/joycecurcirt539-dot/MirrlyBench).
+`src/bench/` (enabled by `bench-runner`, extended black-box driver by `bench-cli`) exposes in-process benchmarks (`StartEngineBenchmark`, `GetEngineBenchmarkStatusJson`, `StopEngineBenchmark`) completely isolated from global `STATS`. It powers both the mobile app and desktop CLI/HTML viewer in [MirrlyBench](https://github.com/MirrlyDev/MirrlyBench).
 
 ### `MirrlyEngine V6` (`v6.0.0`) Benchmark Results
 
@@ -250,9 +250,9 @@ llvm-readelf -lW target/jniLibs/arm64-v8a/libmirrlyengine.so
 
 ## 9. Ecosystem and Links
 
-* **[Mirrly TG Proxy](https://github.com/joycecurcirt539-dot/Mirrly-TG-Proxy)**: Android local proxy (`MTProto` / `SOCKS5` via JNA) and VPN client.
-* **[MirrlyGram](https://github.com/joycecurcirt539-dot/MirrlyGram)**: Android Telegram client with embedded `libmirrlyengine.so` (JNI).
+* **[Mirrly TG Proxy](https://github.com/MirrlyDev/Mirrly-TG-Proxy)**: Android local proxy (`MTProto` / `SOCKS5` via JNA) and VPN client.
+* **[MirrlyGram](https://github.com/MirrlyDev/MirrlyGram)**: Android Telegram client with embedded `libmirrlyengine.so` (JNI).
 * **Mirrly Proxy (Windows Desktop)**: Rust/Tauri desktop client linking `mirrlyengine` as an `rlib`.
-* **[MirrlyBench](https://github.com/joycecurcirt539-dot/MirrlyBench)**: Android & PC CLI benchmark suite using `mirrlyengine` (`feature = "bench-cli"`).
+* **[MirrlyBench](https://github.com/MirrlyDev/MirrlyBench)**: Android & PC CLI benchmark suite using `mirrlyengine` (`feature = "bench-cli"`).
 * **[Flowseal](https://github.com/Flowseal)**: original Cloudflare WebSocket tunneling concept (`tg-ws-proxy`).
 * **Telegram**: [@WhyOKyHb](https://t.me/WhyOKyHb)

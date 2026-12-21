@@ -106,6 +106,7 @@ void SetLogCallback(mirrly_log_callback_t callback, void* user_data);
 /* -------------------------------------------------------------------------- */
 
 void ResetNetworkSockets(void);
+void SoftHandoverReconnect(void);
 void EmergencyKillAllSockets(void);
 void SuspendNetworkSockets(void);
 void WarmupWsPool(void);
