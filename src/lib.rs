@@ -281,6 +281,19 @@ pub fn build_stats_json() -> String {
             "socks5_optimistic_enabled".to_string(),
             serde_json::json!(config::SOCKS5_OPTIMISTIC_RESPONSE.load(Ordering::Relaxed)),
         );
+        let (last_stage, last_err, last_dns_err, last_pkt_err) = config::get_diag_stage_snapshot();
+        map.insert("last_connect_stage".to_string(), serde_json::json!(last_stage));
+        map.insert("last_connect_error".to_string(), serde_json::json!(last_err));
+        map.insert("last_dns_error".to_string(), serde_json::json!(last_dns_err));
+        map.insert("last_packet_error".to_string(), serde_json::json!(last_pkt_err));
+        map.insert(
+            "autopilot_deferred_apply".to_string(),
+            serde_json::json!(autopilot::is_deferred_apply()),
+        );
+        map.insert(
+            "autopilot_auto_bootstrap".to_string(),
+            serde_json::json!(autopilot::is_auto_bootstrap_enabled()),
+        );
     }
     obj.to_string()
 }
@@ -2377,6 +2390,27 @@ pub extern "C" fn ResetAutoCalibrationCache() {
 }
 
 #[no_mangle]
+pub extern "C" fn SetAutoPilotAutoBootstrapEnabled(enabled: c_int) {
+    autopilot::set_auto_bootstrap_enabled(enabled != 0);
+}
+
+#[no_mangle]
+pub extern "C" fn SetAutoPilotDeferredApply(enabled: c_int) {
+    autopilot::set_deferred_apply(enabled != 0);
+}
+
+#[no_mangle]
+pub extern "C" fn ApplyCalibratedProfileNow() -> c_int {
+    autopilot::apply_staged_profile_now()
+}
+
+#[no_mangle]
+pub extern "C" fn GetDiagnosticLogJson() -> *mut c_char {
+    let json = config::build_diagnostic_log_json();
+    CString::new(json).unwrap_or_default().into_raw()
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn SetTlsSplitOptions(
     c_mode: *const c_char,
     delay_ms: c_int,
@@ -3132,6 +3166,46 @@ mod jni_bridge {
         _class: JClass,
     ) {
         ResetAutoCalibrationCache();
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_org_telegram_messenger_mirrly_MirrlyEngineController_nativeSetAutoPilotAutoBootstrapEnabled(
+        _env: JNIEnv,
+        _class: JClass,
+        enabled: JBoolean,
+    ) {
+        SetAutoPilotAutoBootstrapEnabled(if enabled != 0 { 1 } else { 0 });
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_org_telegram_messenger_mirrly_MirrlyEngineController_nativeSetAutoPilotDeferredApply(
+        _env: JNIEnv,
+        _class: JClass,
+        enabled: JBoolean,
+    ) {
+        SetAutoPilotDeferredApply(if enabled != 0 { 1 } else { 0 });
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_org_telegram_messenger_mirrly_MirrlyEngineController_nativeApplyCalibratedProfileNow(
+        _env: JNIEnv,
+        _class: JClass,
+    ) -> JInt {
+        ApplyCalibratedProfileNow()
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_org_telegram_messenger_mirrly_MirrlyEngineController_nativeGetDiagnosticLogJson(
+        env: JNIEnv,
+        _class: JClass,
+    ) -> JString {
+        let ptr = GetDiagnosticLogJson();
+        if ptr.is_null() {
+            return jni_new_string(env, "{}");
+        }
+        let s = std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned();
+        FreeString(ptr);
+        jni_new_string(env, &s)
     }
 
     #[no_mangle]

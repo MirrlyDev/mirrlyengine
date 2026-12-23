@@ -2209,8 +2209,281 @@ pub fn human_bytes(n: i64) -> String {
 // Logger (platform stderr / Android logcat / C-FFI callback)
 // ---------------------------------------------------------------------------
 
+const DIAG_RING_CAP: usize = 180;
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct DiagLogEntry {
+    ts_ms: u64,
+    level: u8,
+    tag: String,
+    msg: String,
+}
+
+struct DiagLogState {
+    entries: VecDeque<DiagLogEntry>,
+    last_connect_stage: String,
+    last_connect_error: String,
+    last_dns_error: String,
+    last_packet_error: String,
+}
+
+static DIAG_LOG_STATE: Lazy<Mutex<DiagLogState>> = Lazy::new(|| {
+    Mutex::new(DiagLogState {
+        entries: VecDeque::with_capacity(DIAG_RING_CAP),
+        last_connect_stage: String::new(),
+        last_connect_error: String::new(),
+        last_dns_error: String::new(),
+        last_packet_error: String::new(),
+    })
+});
+
+fn now_epoch_ms_u64() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn is_private_or_cgnat_ipv4(a: u8, b: u8) -> bool {
+    a == 10
+        || (a == 192 && b == 168)
+        || (a == 172 && (16..=31).contains(&b))
+        || (a == 100 && (64..=127).contains(&b))
+        || (a == 169 && b == 254)
+}
+
+pub fn sanitize_diag_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len().min(320));
+    let trimmed = if input.len() > 320 {
+        let mut end = 320;
+        while end > 0 && !input.is_char_boundary(end) {
+            end -= 1;
+        }
+        &input[..end]
+    } else {
+        input
+    };
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        // Mask route fingerprint literals: v4:<addr>, v6:<addr>
+        if (bytes[i] == b'v' || bytes[i] == b'V')
+            && i + 3 < bytes.len()
+            && (bytes[i + 1] == b'4' || bytes[i + 1] == b'6')
+            && bytes[i + 2] == b':'
+        {
+            out.push(bytes[i] as char);
+            out.push(bytes[i + 1] as char);
+            out.push(':');
+            i += 3;
+            let start = i;
+            while i < bytes.len()
+                && !matches!(
+                    bytes[i],
+                    b'|' | b' ' | b',' | b')' | b']' | b'}' | b'"' | b'\'' | b'\\' | b'\n' | b'\r' | b';'
+                )
+            {
+                i += 1;
+            }
+            if i > start {
+                out.push_str("<ip>");
+            }
+            continue;
+        }
+
+        // Mask MTProto hex secrets (ee/dd + >=32 hex chars).
+        if (i == 0 || !bytes[i - 1].is_ascii_hexdigit())
+            && i + 34 <= bytes.len()
+            && ((bytes[i] == b'e' && bytes[i + 1] == b'e')
+                || (bytes[i] == b'd' && bytes[i + 1] == b'd'))
+        {
+            let mut j = i;
+            while j < bytes.len() && bytes[j].is_ascii_hexdigit() {
+                j += 1;
+            }
+            if j - i >= 34 {
+                out.push_str("<secret>");
+                i = j;
+                continue;
+            }
+        }
+
+        // Mask private/CGNAT IPv4 literals (keep loopback and public DC/anycast IPs readable).
+        if bytes[i].is_ascii_digit() && (i == 0 || (!bytes[i - 1].is_ascii_digit() && bytes[i - 1] != b'.')) {
+            let mut j = i;
+            while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b'.') {
+                j += 1;
+            }
+            let cand = &trimmed[i..j];
+            if let Ok(ip) = cand.parse::<std::net::Ipv4Addr>() {
+                let oct = ip.octets();
+                if is_private_or_cgnat_ipv4(oct[0], oct[1]) {
+                    out.push_str("<local-ip>");
+                    i = j;
+                    continue;
+                }
+            }
+            out.push_str(cand);
+            i = j;
+            continue;
+        }
+
+        // Mask link-local / ULA IPv6 literals (fe80::, fc00::/7).
+        if (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+            && i + 5 < bytes.len()
+            && ((trimmed[i..].starts_with("fe80:") || trimmed[i..].starts_with("FE80:"))
+                || (bytes[i] == b'f'
+                    && (bytes[i + 1] == b'c' || bytes[i + 1] == b'd')
+                    && bytes[i + 2].is_ascii_hexdigit()
+                    && bytes[i + 3].is_ascii_hexdigit()
+                    && bytes[i + 4] == b':'))
+        {
+            let mut j = i;
+            while j < bytes.len()
+                && (bytes[j].is_ascii_hexdigit() || bytes[j] == b':' || bytes[j] == b'%')
+            {
+                j += 1;
+            }
+            out.push_str("<local-ipv6>");
+            i = j;
+            continue;
+        }
+
+        let ch = trimmed[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+pub fn record_diag_event(level: u8, tag: &str, msg: &str) {
+    let entry = DiagLogEntry {
+        ts_ms: now_epoch_ms_u64(),
+        level,
+        tag: sanitize_diag_text(tag),
+        msg: sanitize_diag_text(msg),
+    };
+    let mut guard = DIAG_LOG_STATE.lock();
+    if guard.entries.len() >= DIAG_RING_CAP {
+        guard.entries.pop_front();
+    }
+    guard.entries.push_back(entry);
+}
+
+pub fn clear_diag_connect_errors() {
+    let mut guard = DIAG_LOG_STATE.lock();
+    guard.last_connect_error.clear();
+    guard.last_dns_error.clear();
+    guard.last_packet_error.clear();
+    if matches!(
+        guard.last_connect_stage.as_str(),
+        "tcp_fail" | "tls_fail" | "tls_timeout" | "ws_upgrade_fail" | "ws_429" | "dns"
+    ) {
+        guard.last_connect_stage.clear();
+    }
+}
+
+pub fn record_connect_stage(stage: &str, detail: &str) {
+    let clean_stage = sanitize_diag_text(stage);
+    let clean_detail = sanitize_diag_text(detail);
+    let mut guard = DIAG_LOG_STATE.lock();
+    if matches!(clean_stage.as_str(), "ws_101" | "autopilot_applied") {
+        guard.last_connect_error.clear();
+        guard.last_dns_error.clear();
+        guard.last_packet_error.clear();
+        guard.last_connect_stage = clean_stage.clone();
+    } else if !(clean_stage == "tcp_ok" && !guard.last_connect_error.is_empty()) {
+        // Keep the active failure stage intact while a concurrent TCP SYN/ACK lands
+        // so diagnostics never pair "tcp_ok" with a prior timeout/upgrade error.
+        guard.last_connect_stage = clean_stage.clone();
+    }
+    if guard.entries.len() >= DIAG_RING_CAP {
+        guard.entries.pop_front();
+    }
+    guard.entries.push_back(DiagLogEntry {
+        ts_ms: now_epoch_ms_u64(),
+        level: 0,
+        tag: clean_stage,
+        msg: clean_detail,
+    });
+}
+
+pub fn record_connect_error(stage: &str, err: &str) {
+    let clean_stage = sanitize_diag_text(stage);
+    let clean_err = sanitize_diag_text(err);
+    let mut guard = DIAG_LOG_STATE.lock();
+    guard.last_connect_stage = clean_stage.clone();
+    guard.last_connect_error = clean_err.clone();
+    if guard.entries.len() >= DIAG_RING_CAP {
+        guard.entries.pop_front();
+    }
+    guard.entries.push_back(DiagLogEntry {
+        ts_ms: now_epoch_ms_u64(),
+        level: 1,
+        tag: clean_stage,
+        msg: clean_err,
+    });
+}
+
+pub fn record_dns_error(err: &str) {
+    let clean_err = sanitize_diag_text(err);
+    let mut guard = DIAG_LOG_STATE.lock();
+    guard.last_dns_error = clean_err.clone();
+    guard.last_connect_stage = "dns".to_string();
+    guard.last_connect_error = clean_err.clone();
+    if guard.entries.len() >= DIAG_RING_CAP {
+        guard.entries.pop_front();
+    }
+    guard.entries.push_back(DiagLogEntry {
+        ts_ms: now_epoch_ms_u64(),
+        level: 1,
+        tag: "dns".to_string(),
+        msg: clean_err,
+    });
+}
+
+pub fn record_packet_error(stage: &str, err: &str) {
+    let clean_stage = sanitize_diag_text(stage);
+    let clean_err = sanitize_diag_text(err);
+    let mut guard = DIAG_LOG_STATE.lock();
+    guard.last_packet_error = format!("{clean_stage}: {clean_err}");
+    if guard.entries.len() >= DIAG_RING_CAP {
+        guard.entries.pop_front();
+    }
+    guard.entries.push_back(DiagLogEntry {
+        ts_ms: now_epoch_ms_u64(),
+        level: 1,
+        tag: clean_stage,
+        msg: clean_err,
+    });
+}
+
+pub fn get_diag_stage_snapshot() -> (String, String, String, String) {
+    let guard = DIAG_LOG_STATE.lock();
+    (
+        guard.last_connect_stage.clone(),
+        guard.last_connect_error.clone(),
+        guard.last_dns_error.clone(),
+        guard.last_packet_error.clone(),
+    )
+}
+
+pub fn build_diagnostic_log_json() -> String {
+    let guard = DIAG_LOG_STATE.lock();
+    serde_json::json!({
+        "schema_version": 1,
+        "last_connect_stage": guard.last_connect_stage,
+        "last_connect_error": guard.last_connect_error,
+        "last_dns_error": guard.last_dns_error,
+        "last_packet_error": guard.last_packet_error,
+        "entries": guard.entries.iter().collect::<Vec<_>>(),
+    })
+    .to_string()
+}
+
 fn emit(level: crate::platform::LogLevel, prefix: &str, msg: &str) {
     let line = format!("{}{}", prefix, msg);
+    record_diag_event(level as u8, "engine", &line);
     crate::platform::emit_log(level, &line);
 }
 

@@ -2752,6 +2752,21 @@ fn committed_happy_eyeballs_delay(committed_ms: u64, is_mobile: bool) -> Duratio
     Duration::from_millis(delay)
 }
 
+/// Maps a WebSocket upgrade failure to its recovery cause without tripping worker
+/// circuit breakers across every domain on transient transport timeouts or cancels.
+pub fn ws_upgrade_error_recovery_cause(err: &WsError) -> Option<crate::recovery::RecoveryCause> {
+    match err {
+        WsError::Canceled => None,
+        WsError::Handshake(h) if h.status_code == 429 => {
+            Some(crate::recovery::RecoveryCause::RateLimited429)
+        }
+        WsError::Handshake(_) => Some(crate::recovery::RecoveryCause::HttpUpgradeRejected),
+        WsError::Timeout | WsError::Io(_) | WsError::Other(_) => {
+            Some(crate::recovery::RecoveryCause::TcpTimeout)
+        }
+    }
+}
+
 pub async fn ws_upgrade_stream(
     stream: WsStream,
     host_header: &str,
@@ -3380,9 +3395,11 @@ pub async fn ws_connect_happy_eyeballs_split_with_tls(
                                 crate::recovery::EstablishmentStage::Tcp,
                                 tcp_rtt,
                             );
+                            crate::config::record_connect_stage("tcp_ok", &format!("{host_header} {tcp_rtt}ms"));
                             stream
                         }
                         Err(e) => {
+                            crate::config::record_connect_error("tcp_fail", &format!("{host_header}: {e:?}"));
                             crate::recovery::record_stage_failure(
                                 expected.network,
                                 &host_header,
@@ -3445,6 +3462,7 @@ pub async fn ws_connect_happy_eyeballs_split_with_tls(
                                 }
                                 Ok(Err(e)) => {
                                     let duration_ms = tls_start.elapsed().as_millis() as u64;
+                                    crate::config::record_connect_error("tls_fail", &format!("{host_header} {duration_ms}ms: {e}"));
                                     crate::tls_observability::TLS_TRACKER.write().record_failure(
                                         &host_header,
                                         expected.network,
@@ -3469,6 +3487,7 @@ pub async fn ws_connect_happy_eyeballs_split_with_tls(
                                 }
                                 Err(_) => {
                                     let duration_ms = tls_start.elapsed().as_millis() as u64;
+                                    crate::config::record_connect_error("tls_timeout", &format!("{host_header} {duration_ms}ms"));
                                     crate::tls_observability::TLS_TRACKER.write().record_failure(
                                         &host_header,
                                         expected.network,
@@ -3533,27 +3552,29 @@ pub async fn ws_connect_happy_eyeballs_split_with_tls(
                     Ok(w) => {
                         w.set_peer_ip(addr.ip());
                         let colo = w.colo().to_string();
+                        crate::config::record_connect_stage("ws_101", &format!("{host_header} colo={colo}"));
                         crate::node_independence::NODE_INDEPENDENCE_TRACKER
                             .write()
                             .record_node_handshake_success(&host_header, addr.ip(), &colo);
                         w
                     }
                     Err(e) => {
-                        crate::node_independence::NODE_INDEPENDENCE_TRACKER
-                            .write()
-                            .record_node_failure(&host_header, Some(addr.ip()), None);
-                        crate::recovery::record_stage_failure(
-                            expected.network,
-                            &host_header,
-                            addr.ip(),
-                            crate::recovery::EstablishmentStage::Wss,
-                        );
-                        let cause = if is_http_status_error(&e, 429) {
-                            crate::recovery::RecoveryCause::RateLimited429
-                        } else {
-                            crate::recovery::RecoveryCause::HttpUpgradeRejected
-                        };
-                        crate::recovery::record_if_current(expected, &host_header, cause);
+                        if let Some(cause) = ws_upgrade_error_recovery_cause(&e) {
+                            let is_429 = cause == crate::recovery::RecoveryCause::RateLimited429;
+                            let stage = if is_429 { "ws_429" } else { "ws_upgrade_fail" };
+                            STATS.ws_errors.fetch_add(1, Ordering::Relaxed);
+                            crate::config::record_connect_error(stage, &format!("{host_header}: {e:?}"));
+                            crate::node_independence::NODE_INDEPENDENCE_TRACKER
+                                .write()
+                                .record_node_failure(&host_header, Some(addr.ip()), None);
+                            crate::recovery::record_stage_failure(
+                                expected.network,
+                                &host_header,
+                                addr.ip(),
+                                crate::recovery::EstablishmentStage::Wss,
+                            );
+                            crate::recovery::record_if_current(expected, &host_header, cause);
+                        }
                         if let (Some(ref holder), Some(ed)) = (&early_data_holder, maybe_ed) {
                             *holder.lock().await = Some(ed);
                         }

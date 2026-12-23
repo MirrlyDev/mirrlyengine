@@ -25,7 +25,66 @@ pub const AUTOPILOT_MODE_EMERGENCY_RESCUE: i32 = 2;
 
 pub static AUTO_PILOT_MODE: AtomicI32 = AtomicI32::new(AUTOPILOT_MODE_FULL_AUTO);
 pub static AUTO_PILOT_ENABLED: AtomicBool = AtomicBool::new(true);
+pub static AUTO_BOOTSTRAP_ENABLED: AtomicBool = AtomicBool::new(true);
+pub static DEFERRED_APPLY: AtomicBool = AtomicBool::new(false);
 static RUN_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+pub fn set_auto_bootstrap_enabled(enabled: bool) {
+    AUTO_BOOTSTRAP_ENABLED.store(enabled, Ordering::Release);
+}
+
+#[inline]
+pub fn is_auto_bootstrap_enabled() -> bool {
+    AUTO_BOOTSTRAP_ENABLED.load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn set_deferred_apply(enabled: bool) {
+    DEFERRED_APPLY.store(enabled, Ordering::Release);
+}
+
+#[inline]
+pub fn is_deferred_apply() -> bool {
+    DEFERRED_APPLY.load(Ordering::Acquire)
+}
+
+fn is_profile_cacheable(profile: &CalibratedProfile) -> bool {
+    profile.schema_version >= 3
+        && !profile.partial_timeout
+        && (profile.chats_ok || profile.media_ok)
+        && profile.diagnosis_code != "OFFLINE"
+        && profile.diagnosis_code != "REGIONAL_WHITELIST"
+        && !(!profile.tls_enabled && profile.diagnosis_code == "DEGRADED_OR_RATE_LIMITED")
+}
+
+/// Applies the staged profile captured by the latest completed calibration run.
+/// Returns `1` on apply, `0` when no healthy staged profile is available, or `-1` on offline/incomplete profile.
+pub fn apply_staged_profile_now() -> i32 {
+    let profile_opt = {
+        let guard = ACTIVE_RUN.lock();
+        guard.status.applied_profile.clone()
+    };
+    let Some(profile) = profile_opt else {
+        return 0;
+    };
+    if !is_profile_cacheable(&profile) {
+        return -1;
+    }
+    apply_calibrated_profile(&profile);
+    {
+        let mut guard = ACTIVE_RUN.lock();
+        guard.status.staged_profile_ready = false;
+    }
+    crate::config::record_connect_stage(
+        "autopilot_applied",
+        &format!(
+            "tls={} split={} doh={} diag={}",
+            profile.tls_enabled, profile.tls_split_mode, profile.doh_mode, profile.diagnosis_code
+        ),
+    );
+    1
+}
 
 #[inline]
 pub fn auto_pilot_mode_name(mode: i32) -> &'static str {
@@ -76,6 +135,8 @@ pub fn set_auto_pilot_mode(mode: i32) {
         }
         if prev != AUTOPILOT_MODE_FULL_AUTO
             && clamped == AUTOPILOT_MODE_FULL_AUTO
+            && is_auto_bootstrap_enabled()
+            && crate::config::is_screen_on()
             && crate::is_any_proxy_running()
         {
             if let Some(handle) = Handle::try_current().ok().or_else(crate::try_runtime_handle) {
@@ -295,6 +356,7 @@ pub struct AutoCalibrationStatus {
     pub local_mode: String,
     pub from_cache: bool,
     pub generation: u64,
+    pub staged_profile_ready: bool,
     pub plane_health: PlaneHealthSnapshot,
     pub emergency_rescue_applied: bool,
     pub emergency_rescue_reason: String,
@@ -321,6 +383,7 @@ impl Default for AutoCalibrationStatus {
             local_mode: "socks5".to_string(),
             from_cache: false,
             generation: 1,
+            staged_profile_ready: false,
             plane_health: PlaneHealthSnapshot::default(),
             emergency_rescue_applied: false,
             emergency_rescue_reason: String::new(),
@@ -441,7 +504,7 @@ pub fn lookup_cached_profile(network_key: &str, local_mode: &str) -> Option<Cali
     let now = now_epoch_ms();
     let store = CACHE_STORE.read();
     let entry = store.entries.get(&key)?;
-    if entry.schema_version < 3 || entry.partial_timeout || (!entry.chats_ok && !entry.media_ok) {
+    if !is_profile_cacheable(entry) {
         return None;
     }
     if entry.updated_at_ms > 0 && now.saturating_sub(entry.updated_at_ms) > CACHE_TTL_MS {
@@ -453,6 +516,9 @@ pub fn lookup_cached_profile(network_key: &str, local_mode: &str) -> Option<Cali
 }
 
 pub fn save_cached_profile(mut profile: CalibratedProfile) {
+    if !is_profile_cacheable(&profile) {
+        return;
+    }
     ensure_cache_loaded();
     strip_ephemeral_thermal_fields(&mut profile);
     let key = cache_composite_key(&profile.network_key, &profile.local_mode);
@@ -852,8 +918,9 @@ fn finish_run_status(
     guard.status.phase = phase.to_string();
     guard.status.progress_percent = progress.min(100);
     guard.status.plane_health = plane_snap;
-    if let Some(started) = guard.started_at {
-        guard.status.elapsed_ms = started.elapsed().as_millis() as u64;
+    guard.status.elapsed_ms = guard.started_at.map(|s| s.elapsed().as_millis() as u64).unwrap_or(guard.status.elapsed_ms);
+    if state == "canceled" || state == "error" || state == "timed_out_partial_started" {
+        guard.status.staged_profile_ready = false;
     }
     if let Some(p) = profile {
         guard.status.applied_profile = Some(p);
@@ -988,6 +1055,7 @@ pub fn on_network_generation_changed(new_generation: u64) {
             ph.snapshot.runtime_escalation_attempts = 0;
             ph.snapshot.pipeline_escalation_round = 0;
             ph.snapshot.last_escalation_ms = 0;
+            crate::config::clear_diag_connect_errors();
         }
     }
     let mut guard = ACTIVE_RUN.lock();
@@ -996,14 +1064,26 @@ pub fn on_network_generation_changed(new_generation: u64) {
     guard.status.emergency_rescue_actions.clear();
     guard.status.emergency_rescue_at_ms = 0;
     guard.status.emergency_rescue_recovered = false;
-    if guard.status.state == "running" && guard.status.generation != new_generation {
-        guard.cancel.cancel();
-        guard.status.state = "canceled".to_string();
-        guard.status.error = "network_generation_changed".to_string();
-        crate::linfo!(
-            "[AutoPilot] Active calibration canceled due to network generation change -> gen={}",
-            new_generation
-        );
+    if guard.status.generation != new_generation {
+        guard.status.applied_profile = None;
+        guard.status.staged_profile_ready = false;
+        guard.status.from_cache = false;
+        guard.status.elapsed_ms = 0;
+        if guard.status.state == "running" {
+            guard.cancel.cancel();
+            guard.status.state = "canceled".to_string();
+            guard.status.error = "network_generation_changed".to_string();
+            crate::linfo!(
+                "[AutoPilot] Active calibration canceled due to network generation change -> gen={}",
+                new_generation
+            );
+        } else {
+            guard.status.state = "idle".to_string();
+            guard.status.phase = "idle".to_string();
+            guard.status.progress_percent = 0;
+            guard.status.error.clear();
+        }
+        guard.status.generation = new_generation;
     }
 }
 
@@ -1076,6 +1156,7 @@ static PLANE_HEALTH: Lazy<Mutex<PlaneHealthState>> = Lazy::new(|| {
 });
 
 fn record_emergency_rescue(reason: &str, actions: Vec<String>) {
+    crate::config::record_connect_stage("autopilot_rescue", &format!("{reason}: {}", actions.join("+")));
     let now = now_epoch_ms();
     let mut guard = ACTIVE_RUN.lock();
     guard.status.emergency_rescue_applied = true;
@@ -1083,14 +1164,16 @@ fn record_emergency_rescue(reason: &str, actions: Vec<String>) {
     guard.status.emergency_rescue_actions = actions.clone();
     guard.status.emergency_rescue_at_ms = now;
     guard.status.emergency_rescue_recovered = false;
-    if let Some(ref mut ap) = guard.status.applied_profile {
-        ap.decisions.push(AutoPilotDecision {
-            code: reason.to_string(),
-            setting: "emergency_rescue".to_string(),
-            value: actions.join("+"),
-            metric_ms: now as i64,
-        });
-        ap.applied_settings = build_applied_settings_snapshot(ap);
+    if guard.status.generation == crate::generation_guard::current_network() {
+        if let Some(ref mut ap) = guard.status.applied_profile {
+            ap.decisions.push(AutoPilotDecision {
+                code: reason.to_string(),
+                setting: "emergency_rescue".to_string(),
+                value: actions.join("+"),
+                metric_ms: now as i64,
+            });
+            ap.applied_settings = build_applied_settings_snapshot(ap);
+        }
     }
 }
 
@@ -1298,7 +1381,7 @@ pub fn maybe_detect_native_network_change(local_mode: &str) {
                 "native_route_fingerprint_changed"
             });
 
-            if get_auto_pilot_mode() == AUTOPILOT_MODE_FULL_AUTO {
+            if get_auto_pilot_mode() == AUTOPILOT_MODE_FULL_AUTO && is_auto_bootstrap_enabled() {
                 if let Some(handle) = Handle::try_current().ok().or_else(crate::try_runtime_handle) {
                     let route_key = format!("route:{fp}");
                     let _ = start_auto_calibration(
@@ -1321,6 +1404,21 @@ pub fn maybe_detect_native_network_change(local_mode: &str) {
 pub fn record_plane_outcome(dc_id: i32, is_media: bool, success: bool, bytes: u64) {
     crate::config::maybe_refresh_autonomous_sysfs_telemetry();
     record_plane_outcome_at(dc_id, is_media, success, bytes, now_epoch_ms());
+}
+
+/// Generation-guarded variant used by async dial/bridge failure branches so stale
+/// pre-handover failures cannot poison the newly activated network generation.
+pub fn record_plane_outcome_for_gen(
+    expected_gen: u64,
+    dc_id: i32,
+    is_media: bool,
+    success: bool,
+    bytes: u64,
+) {
+    if !success && expected_gen != crate::generation_guard::current_network() {
+        return;
+    }
+    record_plane_outcome(dc_id, is_media, success, bytes);
 }
 
 pub(crate) fn record_plane_outcome_at(
@@ -1486,39 +1584,43 @@ pub(crate) fn record_plane_outcome_at(
                 "[AutoPilot][EmergencyRescue] Hard chat outage detected on DC{}; applying minimal TLS split + HTTP80 rescue",
                 dc_id
             );
+            let mut actions = Vec::with_capacity(4);
+            if !crate::ws::is_tls_enabled() {
+                crate::ws::set_tls_enabled(true);
+                actions.push("tls_enabled=true".to_string());
+            }
             crate::ws::set_tls_client_hello_split_enabled(true);
             crate::config::set_tls_split_all_domains_enabled(true);
             crate::config::set_ws_http_fallback_enabled(true);
+            actions.push("tls_client_hello_split=true".to_string());
+            actions.push("tls_split_all_domains=true".to_string());
+            actions.push("ws_http_fallback=true".to_string());
             crate::balancer::BALANCER.write().reset_ranking();
-            record_emergency_rescue(
-                "chat_outage_rescue",
-                vec![
-                    "tls_client_hello_split=true".to_string(),
-                    "tls_split_all_domains=true".to_string(),
-                    "ws_http_fallback=true".to_string(),
-                ],
-            );
+            record_emergency_rescue("chat_outage_rescue", actions);
         } else {
             crate::lwarn!(
                 "[AutoPilot][EmergencyRescue] Persistent chat outage on DC{}; escalating to Stage 2 multisplit/fragment/padding rescue",
                 dc_id
             );
+            let mut actions = Vec::with_capacity(7);
+            if !crate::ws::is_tls_enabled() {
+                crate::ws::set_tls_enabled(true);
+                actions.push("tls_enabled=true".to_string());
+            }
+            crate::ws::set_tls_client_hello_split_enabled(true);
             crate::config::set_tls_split_mode_str("multisplit");
             crate::config::set_tls_split_delay_ms(12);
             crate::config::set_tls_record_fragment_enabled(true);
             crate::ws::set_tls_record_padding_enabled(true);
             crate::config::SOCKS5_OPTIMISTIC_RESPONSE.store(false, Ordering::Relaxed);
+            actions.push("tls_client_hello_split=true".to_string());
+            actions.push("tls_split_mode=multisplit".to_string());
+            actions.push("tls_split_delay_ms=12".to_string());
+            actions.push("tls_record_fragment=true".to_string());
+            actions.push("tls_record_padding=true".to_string());
+            actions.push("socks5_optimistic=false".to_string());
             crate::balancer::BALANCER.write().reset_ranking();
-            record_emergency_rescue(
-                "chat_outage_rescue_stage2",
-                vec![
-                    "tls_split_mode=multisplit".to_string(),
-                    "tls_split_delay_ms=12".to_string(),
-                    "tls_record_fragment=true".to_string(),
-                    "tls_record_padding=true".to_string(),
-                    "socks5_optimistic=false".to_string(),
-                ],
-            );
+            record_emergency_rescue("chat_outage_rescue_stage2", actions);
         }
     }
 
@@ -1528,16 +1630,21 @@ pub(crate) fn record_plane_outcome_at(
                 "[AutoPilot][EmergencyRescue] Hard media outage detected on DC{}; enabling stripe/safe-handshake/HTTP80 rescue",
                 dc_id
             );
+            let mut actions = Vec::with_capacity(7);
+            if !crate::ws::is_tls_enabled() {
+                crate::ws::set_tls_enabled(true);
+                crate::ws::set_tls_client_hello_split_enabled(true);
+                actions.push("tls_enabled=true".to_string());
+                actions.push("tls_client_hello_split=true".to_string());
+            }
             crate::config::set_media_cdn_stripe_enabled(true);
             crate::config::set_socks5_safe_media_handshake_enabled(true);
             crate::config::set_tls_split_all_domains_enabled(true);
             crate::config::set_ws_http_fallback_enabled(true);
-            let mut actions = vec![
-                "media_cdn_stripe=true".to_string(),
-                "socks5_safe_media_handshake=true".to_string(),
-                "tls_split_all_domains=true".to_string(),
-                "ws_http_fallback=true".to_string(),
-            ];
+            actions.push("media_cdn_stripe=true".to_string());
+            actions.push("socks5_safe_media_handshake=true".to_string());
+            actions.push("tls_split_all_domains=true".to_string());
+            actions.push("ws_http_fallback=true".to_string());
             if crate::config::get_media_gateway_mode() == crate::config::MEDIA_GATEWAY_DEFAULT {
                 crate::config::set_media_gateway_mode(crate::config::MEDIA_GATEWAY_FLOWSEAL_220);
                 actions.push("media_gateway_mode=flowseal_220".to_string());
@@ -1548,22 +1655,25 @@ pub(crate) fn record_plane_outcome_at(
                 "[AutoPilot][EmergencyRescue] Persistent media outage on DC{}; escalating to Stage 2 multisplit/fragment/padding rescue",
                 dc_id
             );
+            let mut actions = Vec::with_capacity(7);
+            if !crate::ws::is_tls_enabled() {
+                crate::ws::set_tls_enabled(true);
+                actions.push("tls_enabled=true".to_string());
+            }
+            crate::ws::set_tls_client_hello_split_enabled(true);
             crate::config::set_tls_split_mode_str("multisplit");
             crate::config::set_tls_split_delay_ms(12);
             crate::config::set_tls_record_fragment_enabled(true);
             crate::ws::set_tls_record_padding_enabled(true);
             crate::config::SOCKS5_OPTIMISTIC_RESPONSE.store(false, Ordering::Relaxed);
+            actions.push("tls_client_hello_split=true".to_string());
+            actions.push("tls_split_mode=multisplit".to_string());
+            actions.push("tls_split_delay_ms=12".to_string());
+            actions.push("tls_record_fragment=true".to_string());
+            actions.push("tls_record_padding=true".to_string());
+            actions.push("socks5_optimistic=false".to_string());
             crate::balancer::BALANCER.write().reset_ranking();
-            record_emergency_rescue(
-                "media_outage_rescue_stage2",
-                vec![
-                    "tls_split_mode=multisplit".to_string(),
-                    "tls_split_delay_ms=12".to_string(),
-                    "tls_record_fragment=true".to_string(),
-                    "tls_record_padding=true".to_string(),
-                    "socks5_optimistic=false".to_string(),
-                ],
-            );
+            record_emergency_rescue("media_outage_rescue_stage2", actions);
         }
     }
 
@@ -1622,32 +1732,35 @@ pub fn record_runtime_stall(bytes_before_stall: u64) {
     if !triggered {
         return;
     }
+    crate::config::record_packet_error("tspu_16kb_stall", &format!("stalled at {} KB", bytes_before_stall / 1024));
     crate::lwarn!(
         "[AutoPilot] Runtime TSPU 16KB cutoff detected (~{} KB); hardening DPI split/padding and disabling optimistic SOCKS5",
         bytes_before_stall / 1024
     );
+    let mut rescue_actions = Vec::with_capacity(5);
+    if !crate::ws::is_tls_enabled() {
+        crate::ws::set_tls_enabled(true);
+        rescue_actions.push("tls_enabled=true".to_string());
+    }
     crate::ws::set_tls_client_hello_split_enabled(true);
     crate::config::set_tls_split_all_domains_enabled(true);
     crate::config::set_tls_record_fragment_enabled(true);
     crate::ws::set_tls_record_padding_enabled(true);
     crate::config::SOCKS5_OPTIMISTIC_RESPONSE.store(false, Ordering::Relaxed);
+    rescue_actions.push("tls_client_hello_split=true".to_string());
+    rescue_actions.push("tls_record_fragment=true".to_string());
+    rescue_actions.push("tls_record_padding=true".to_string());
+    rescue_actions.push("socks5_optimistic=false".to_string());
 
     if mode == AUTOPILOT_MODE_EMERGENCY_RESCUE {
-        record_emergency_rescue(
-            "tspu_16kb_cutoff_rescue",
-            vec![
-                "tls_client_hello_split=true".to_string(),
-                "tls_record_fragment=true".to_string(),
-                "tls_record_padding=true".to_string(),
-                "socks5_optimistic=false".to_string(),
-            ],
-        );
+        record_emergency_rescue("tspu_16kb_cutoff_rescue", rescue_actions);
     }
 
     let mut updated = None;
     {
         let mut guard = ACTIVE_RUN.lock();
         if let Some(ref mut ap) = guard.status.applied_profile {
+            ap.tls_enabled = true;
             ap.tls_client_hello_split = true;
             ap.tls_split_all_domains = true;
             ap.tls_record_fragment = true;
@@ -2122,6 +2235,15 @@ async fn probe_matrix_phase(
     (fallback_16kb_winner, traces)
 }
 
+fn compute_probe_budget_ms(timeout_ms: u64) -> u64 {
+    const TRIAGE_RESERVE_MS: u64 = 6_000;
+    if timeout_ms >= 14_000 {
+        timeout_ms.saturating_sub(TRIAGE_RESERVE_MS)
+    } else {
+        timeout_ms.saturating_sub(timeout_ms / 5)
+    }
+}
+
 /// Checks lightweight TCP connect reachability against neutral domestic Russian allowlisted
 /// hosts (without sending user data) solely to distinguish regional TSPU whitelists ("белые списки")
 /// from complete internet outage when all foreign/CDN paths fail.
@@ -2131,48 +2253,99 @@ async fn probe_ru_whitelist_beacons(cancel: &CancellationToken) -> (u32, Vec<Aut
         ("Yandex RU", "ya.ru:443"),
         ("VK RU", "vk.com:443"),
     ];
-    let mut ok_count = 0u32;
-    let mut traces = Vec::new();
+    let mut join_set = tokio::task::JoinSet::new();
     for &(label, target) in RU_BEACONS {
-        if cancel.is_cancelled() {
-            break;
-        }
-        let started = Instant::now();
-        let addr_opt: Option<SocketAddr> = if let Ok(sa) = target.parse() {
-            Some(sa)
-        } else {
-            tokio::time::timeout(Duration::from_millis(900), tokio::net::lookup_host(target))
-                .await
-                .ok()
-                .and_then(|r| r.ok())
-                .and_then(|mut it| it.next())
-        };
-        let passed = if let Some(addr) = addr_opt {
-            tokio::select! {
-                _ = cancel.cancelled() => false,
-                res = crate::ws::connect_outbound_tcp(&addr, Duration::from_millis(1500)) => res.is_ok(),
+        let tok = cancel.clone();
+        join_set.spawn(async move {
+            if tok.is_cancelled() {
+                return None;
             }
-        } else {
-            false
-        };
-        let rtt = started.elapsed().as_millis().max(1) as i64;
-        if passed {
-            ok_count += 1;
-        }
-        traces.push(AutoPilotProbeTrace {
-            phase: "ru_whitelist_triage".to_string(),
-            label: label.to_string(),
-            target: target.to_string(),
-            passed,
-            rtt_ms: if passed { rtt } else { -1 },
-            detail: if passed {
-                format!("RU beacon OK ({rtt}ms)")
+            let started = Instant::now();
+            let addr_opt: Option<SocketAddr> = if let Ok(sa) = target.parse() {
+                Some(sa)
             } else {
-                "unreachable".to_string()
-            },
+                tokio::time::timeout(Duration::from_millis(900), tokio::net::lookup_host(target))
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .and_then(|mut it| it.next())
+            };
+            let passed = if let Some(addr) = addr_opt {
+                tokio::select! {
+                    _ = tok.cancelled() => false,
+                    res = crate::ws::connect_outbound_tcp(&addr, Duration::from_millis(1500)) => res.is_ok(),
+                }
+            } else {
+                false
+            };
+            let rtt = started.elapsed().as_millis().max(1) as i64;
+            Some((
+                passed,
+                AutoPilotProbeTrace {
+                    phase: "ru_whitelist_triage".to_string(),
+                    label: label.to_string(),
+                    target: target.to_string(),
+                    passed,
+                    rtt_ms: if passed { rtt } else { -1 },
+                    detail: if passed {
+                        format!("RU beacon OK ({rtt}ms)")
+                    } else {
+                        "unreachable".to_string()
+                    },
+                },
+            ))
         });
     }
+    let mut ok_count = 0u32;
+    let mut traces = Vec::with_capacity(RU_BEACONS.len());
+    while let Some(res) = join_set.join_next().await {
+        if let Ok(Some((passed, trace))) = res {
+            if passed {
+                ok_count += 1;
+            }
+            traces.push(trace);
+        }
+    }
     (ok_count, traces)
+}
+
+fn route_fp_is_v4_only(route_fp: &str) -> bool {
+    let mut v4_present = false;
+    let mut v6_present = false;
+    for part in route_fp.split('|') {
+        if let Some(v) = part.strip_prefix("v4:") {
+            v4_present = !v.trim().is_empty();
+        } else if let Some(v) = part.strip_prefix("v6:") {
+            v6_present = !v.trim().is_empty();
+        }
+    }
+    v4_present && !v6_present
+}
+
+pub fn classify_network_diagnosis_with_offline_guard(
+    alive_dcs: usize,
+    any_dc_dns_resolved: bool,
+    engine_marked_offline: bool,
+    ru_whitelist_ok: u32,
+    tspu_16kb_detected: bool,
+    avg_rtt: i64,
+    goodput_kbps: u64,
+    any_429: bool,
+) -> (&'static str, String) {
+    if alive_dcs == 0 && !any_dc_dns_resolved && engine_marked_offline {
+        return (
+            "OFFLINE",
+            "Engine marked offline (network unvalidated); DC probes skipped".to_string(),
+        );
+    }
+    classify_network_diagnosis(
+        alive_dcs,
+        ru_whitelist_ok,
+        tspu_16kb_detected,
+        avg_rtt,
+        goodput_kbps,
+        any_429,
+    )
 }
 
 pub fn classify_network_diagnosis(
@@ -2398,6 +2571,8 @@ async fn run_calibration_pipeline(
         .unwrap_or_else(|| "kws2.pclead.co.uk".to_string());
     let mut doh_mode_chosen = "auto".to_string();
     let mut doh_provider_chosen = "system".to_string();
+    let mut prefetched_primary_ips: Vec<IpAddr> = Vec::new();
+    let engine_marked_offline = crate::network_profile::is_network_offline();
     let sys_ok = tokio::time::timeout(
         Duration::from_millis(1200),
         tokio::net::lookup_host(format!("{primary_probe_host}:443")),
@@ -2421,9 +2596,12 @@ async fn run_calibration_pipeline(
             if cancel.is_cancelled() {
                 return;
             }
-            if let Some(doh_rtt) = crate::cfproxy::probe_doh_provider_rtt(cand_doh, &primary_probe_host).await {
+            if let Some((doh_rtt, ips)) =
+                crate::cfproxy::probe_doh_provider_with_ips(cand_doh, &primary_probe_host).await
+            {
                 doh_mode_chosen = cand_doh.to_string();
                 doh_provider_chosen = cand_doh.to_string();
+                prefetched_primary_ips = ips;
                 let mut p = working.lock();
                 p.probe_trace.push(AutoPilotProbeTrace {
                     phase: "ip_stack".to_string(),
@@ -2434,13 +2612,32 @@ async fn run_calibration_pipeline(
                     detail: format!("{doh_rtt}ms"),
                 });
                 break;
+            } else {
+                let mut p = working.lock();
+                p.probe_trace.push(AutoPilotProbeTrace {
+                    phase: "ip_stack".to_string(),
+                    label: format!("DoH {cand_doh}"),
+                    target: primary_probe_host.clone(),
+                    passed: false,
+                    rtt_ms: -1,
+                    detail: "timeout/err".to_string(),
+                });
             }
         }
-        crate::config::set_doh_mode_str(&doh_mode_chosen);
+        // Do NOT mutate live global doh_mode mid-calibration; commit strictly on profile apply.
     }
 
-    let (ip_family, he_delay, ip_decision, ip_jitter, ip_traces) =
-        probe_ip_family_phase(&primary_probe_host, &[], &cancel).await;
+    let (mut ip_family, he_delay, mut ip_decision, ip_jitter, ip_traces) =
+        probe_ip_family_phase(&primary_probe_host, &prefetched_primary_ips, &cancel).await;
+    if ip_decision.code == "ip_dual_stack_default" && route_fp_is_v4_only(&route_fp) {
+        ip_family = "IPV4_ONLY".to_string();
+        ip_decision = AutoPilotDecision {
+            code: "ip_ipv4_only_route_hint".to_string(),
+            setting: "ip_family_preference".to_string(),
+            value: "IPV4_ONLY".to_string(),
+            metric_ms: -1,
+        };
+    }
     if cancel.is_cancelled() {
         return;
     }
@@ -2553,12 +2750,20 @@ async fn run_calibration_pipeline(
         (5, false),
     ];
 
+    let probe_budget_ms = compute_probe_budget_ms(timeout_ms);
     let mut dc_results = Vec::new();
     let mut any_media_429 = false;
 
     for chunk in slots.chunks(3) {
         if cancel.is_cancelled() {
             return;
+        }
+        if (cal_started_at.elapsed().as_millis() as u64) >= probe_budget_ms {
+            crate::linfo!(
+                "[AutoPilot] Probe budget ({}ms) reached in Phase 3 R1; reserving remaining window for triage",
+                probe_budget_ms
+            );
+            break;
         }
         let mut join_set = tokio::task::JoinSet::new();
         for &(dc_id, is_media) in chunk {
@@ -2648,7 +2853,7 @@ async fn run_calibration_pipeline(
     let mut media_alive = dc_results.iter().filter(|e| e.is_media && e.alive).count();
     if (chats_alive == 0 || media_alive == 0)
         && !any_media_429
-        && (cal_started_at.elapsed().as_millis() as u64) < timeout_ms.saturating_sub(6_000)
+        && (cal_started_at.elapsed().as_millis() as u64) < probe_budget_ms.saturating_sub(4_500)
         && !domains.is_empty()
         && !cancel.is_cancelled()
     {
@@ -2684,11 +2889,15 @@ async fn run_calibration_pipeline(
                 fingerprint: "chrome",
             }
         };
-        let failing_slots: Vec<(i32, bool)> = dc_results
-            .iter()
-            .filter(|e| !e.alive && ((chats_alive == 0 && !e.is_media) || (media_alive == 0 && e.is_media)))
-            .map(|e| (e.dc_id, e.is_media))
-            .collect();
+        let failing_slots: Vec<(i32, bool)> = if !matrix_found && chats_alive == 0 && media_alive == 0 {
+            vec![(2, false), (4, true)]
+        } else {
+            dc_results
+                .iter()
+                .filter(|e| !e.alive && ((chats_alive == 0 && !e.is_media) || (media_alive == 0 && e.is_media)))
+                .map(|e| (e.dc_id, e.is_media))
+                .collect()
+        };
         crate::linfo!(
             "[AutoPilot] Escalation Round 2 on {} failing slot(s) (chats_alive={}, media_alive={})",
             failing_slots.len(),
@@ -2759,7 +2968,7 @@ async fn run_calibration_pipeline(
 
     if (chats_alive == 0 || media_alive == 0)
         && !any_media_429
-        && (cal_started_at.elapsed().as_millis() as u64) < timeout_ms.saturating_sub(4_000)
+        && (cal_started_at.elapsed().as_millis() as u64) < probe_budget_ms.saturating_sub(4_000)
         && !domains.is_empty()
         && !cancel.is_cancelled()
     {
@@ -2782,11 +2991,15 @@ async fn run_calibration_pipeline(
             tls_padding: false,
             fingerprint: "chrome",
         };
-        let failing_slots: Vec<(i32, bool)> = dc_results
-            .iter()
-            .filter(|e| !e.alive && ((chats_alive == 0 && !e.is_media) || (media_alive == 0 && e.is_media)))
-            .map(|e| (e.dc_id, e.is_media))
-            .collect();
+        let failing_slots: Vec<(i32, bool)> = if !matrix_found && chats_alive == 0 && media_alive == 0 {
+            vec![(2, false), (4, true)]
+        } else {
+            dc_results
+                .iter()
+                .filter(|e| !e.alive && ((chats_alive == 0 && !e.is_media) || (media_alive == 0 && e.is_media)))
+                .map(|e| (e.dc_id, e.is_media))
+                .collect()
+        };
         crate::linfo!(
             "[AutoPilot] Escalation Round 3 (HTTP/80 rescue) on {} failing slot(s)",
             failing_slots.len()
@@ -2876,16 +3089,20 @@ async fn run_calibration_pipeline(
     let enable_cellular = is_mobile_env;
     let constrained_shaping = is_mobile_env || high_jitter_or_rtt;
 
+    let skipped_due_to_offline =
+        alive_rtts.is_empty() && (engine_marked_offline || crate::network_profile::is_network_offline());
     let mut ru_ok = 0u32;
-    if alive_rtts.is_empty() || !matrix_found {
+    if (alive_rtts.is_empty() || !matrix_found) && !skipped_due_to_offline {
         let (ok_cnt, ru_traces) = probe_ru_whitelist_beacons(&cancel).await;
         ru_ok = ok_cnt;
         let mut p = working.lock();
         p.probe_trace.extend(ru_traces);
     }
 
-    let (diag_code, diag_detail) = classify_network_diagnosis(
+    let (diag_code, diag_detail) = classify_network_diagnosis_with_offline_guard(
         alive_rtts.len(),
+        !skipped_due_to_offline,
+        skipped_due_to_offline,
         ru_ok,
         detected_16kb,
         avg_rtt,
@@ -3102,18 +3319,36 @@ async fn run_calibration_pipeline(
             .max(escalation_round);
         ph.recalibration_in_flight = false;
     }
-    apply_calibrated_profile(&final_profile);
-    if matrix_found && (final_profile.chats_ok || final_profile.media_ok) {
+    let can_commit = matrix_found && is_profile_cacheable(&final_profile);
+    if can_commit {
         save_cached_profile(final_profile.clone());
+        if !is_deferred_apply() {
+            apply_calibrated_profile(&final_profile);
+        }
     } else {
         crate::lwarn!(
-            "[AutoPilot] Skipping 7-day cache write for transient/unverified profile key={} matrix_found={} chats_ok={} media_ok={}",
+            "[AutoPilot] Skipping cache & auto-apply for unverified/offline/whitelist profile key={} matrix_found={} chats_ok={} media_ok={} diag={}",
             final_profile.network_key,
             matrix_found,
             final_profile.chats_ok,
-            final_profile.media_ok
+            final_profile.media_ok,
+            final_profile.diagnosis_code
         );
     }
+    let staged_ready = can_commit && is_deferred_apply();
+    {
+        let mut guard = ACTIVE_RUN.lock();
+        if guard.run_id == run_id {
+            guard.status.staged_profile_ready = staged_ready;
+        }
+    }
+    crate::config::record_connect_stage(
+        "autopilot_done",
+        &format!(
+            "diag={} chats={} media={} staged={} matrix_found={}",
+            final_profile.diagnosis_code, final_profile.chats_ok, final_profile.media_ok, staged_ready, matrix_found
+        ),
+    );
     finish_run_status(run_id, "completed", "done", 100, Some(final_profile), "");
 }
 
@@ -3273,7 +3508,10 @@ pub fn start_auto_calibration(
                 cached.dc_health.iter().filter(|d| d.alive).count(),
                 cached.decisions.len()
             );
-            apply_calibrated_profile(&cached);
+            let deferred = is_deferred_apply();
+            if !deferred {
+                apply_calibrated_profile(&cached);
+            }
             let plane_snap = PLANE_HEALTH.lock().snapshot.clone();
             let mut guard = ACTIVE_RUN.lock();
             guard.cancel.cancel();
@@ -3293,6 +3531,7 @@ pub fn start_auto_calibration(
                 local_mode: clean_mode,
                 from_cache: true,
                 generation,
+                staged_profile_ready: deferred,
                 plane_health: plane_snap,
                 emergency_rescue_applied: false,
                 emergency_rescue_reason: String::new(),
@@ -3328,6 +3567,7 @@ pub fn start_auto_calibration(
             local_mode: clean_mode.clone(),
             from_cache: false,
             generation,
+            staged_profile_ready: false,
             plane_health: plane_snap,
             emergency_rescue_applied: false,
             emergency_rescue_reason: String::new(),
@@ -3357,17 +3597,38 @@ pub fn start_auto_calibration(
             cancel_child.clone(),
             working_clone.clone(),
         );
-        if tokio::time::timeout(Duration::from_millis(effective_timeout), pipeline)
+        let pipeline_cap_ms = if effective_timeout >= 15_000 {
+            effective_timeout.saturating_sub(4_000)
+        } else {
+            effective_timeout
+        };
+        if tokio::time::timeout(Duration::from_millis(pipeline_cap_ms), pipeline)
             .await
             .is_err()
         {
-            // Hard timeout reached: cancel remaining active probes, commit best partial winners + safe defaults,
+            // Hard timeout reached: cancel remaining active probes, run whitelist triage
+            // within the reserved tail window, commit best partial winners + safe defaults,
             // and release callers so proxy starts immediately without stalling.
             cancel_child.cancel();
             if crate::generation_guard::current_network() != generation {
                 return;
             }
             let mut partial = working_clone.lock().clone();
+            if partial.ru_whitelist_probes_ok == 0
+                && !partial.probe_trace.iter().any(|t| t.phase == "ru_whitelist_triage")
+                && !crate::network_profile::is_network_offline()
+            {
+                let triage_cancel = CancellationToken::new();
+                if let Ok((ok_cnt, ru_traces)) = tokio::time::timeout(
+                    Duration::from_millis(3_500),
+                    probe_ru_whitelist_beacons(&triage_cancel),
+                )
+                .await
+                {
+                    partial.ru_whitelist_probes_ok = ok_cnt;
+                    partial.probe_trace.extend(ru_traces);
+                }
+            }
             partial.partial_timeout = true;
             partial.updated_at_ms = now_epoch_ms();
             let (dc, dd) = classify_network_diagnosis(
@@ -3391,7 +3652,13 @@ pub fn start_auto_calibration(
                 "[AutoPilot] Calibration cap reached for key={}, committing partial profile & refining DCs in background",
                 partial.network_key
             );
-            apply_calibrated_profile(&partial);
+            if !is_deferred_apply() {
+                apply_calibrated_profile(&partial);
+            }
+            crate::config::record_connect_stage(
+                "autopilot_timeout",
+                &format!("partial diag={} deferred={}", partial.diagnosis_code, is_deferred_apply()),
+            );
             crate::linfo!(
                 "[AutoPilot] Skipping 7-day cache write for timed-out partial profile key={}",
                 partial.network_key
@@ -3421,7 +3688,9 @@ pub fn start_auto_calibration(
 /// and no active calibration owns the current network generation, starts calibration
 /// using the zero-packet route fingerprint key.
 pub fn maybe_auto_bootstrap_calibration(rt_handle: &Handle, local_mode: &str) {
-    if get_auto_pilot_mode() != AUTOPILOT_MODE_FULL_AUTO
+    if !is_auto_bootstrap_enabled()
+        || !crate::config::is_screen_on()
+        || get_auto_pilot_mode() != AUTOPILOT_MODE_FULL_AUTO
         || !CFPROXY_ENABLED.load(Ordering::Relaxed)
         || crate::network_profile::is_network_offline()
     {
@@ -3837,6 +4106,7 @@ mod tests {
     fn runtime_stall_16kb_hardens_dpi_and_disables_optimistic_socks5() {
         let _lock = AUTOPILOT_TEST_LOCK.lock();
         let prev_enabled = is_auto_pilot_enabled();
+        let prev_tls = crate::ws::is_tls_enabled();
         let prev_split = crate::ws::is_tls_client_hello_split_enabled();
         let prev_split_all = crate::config::is_tls_split_all_domains_enabled();
         let prev_frag = crate::config::is_tls_record_fragment_enabled();
@@ -3845,6 +4115,7 @@ mod tests {
         let prev_active = ACTIVE_RUN.lock().status.applied_profile.clone();
 
         set_auto_pilot_enabled(true);
+        crate::ws::set_tls_enabled(false);
         crate::ws::set_tls_client_hello_split_enabled(false);
         crate::config::set_tls_split_all_domains_enabled(false);
         crate::config::set_tls_record_fragment_enabled(false);
@@ -3857,6 +4128,7 @@ mod tests {
         assert!(crate::config::SOCKS5_OPTIMISTIC_RESPONSE.load(Ordering::Relaxed));
 
         record_runtime_stall(16 * 1024);
+        assert!(crate::ws::is_tls_enabled());
         assert!(crate::ws::is_tls_client_hello_split_enabled());
         assert!(crate::config::is_tls_split_all_domains_enabled());
         assert!(crate::config::is_tls_record_fragment_enabled());
@@ -3868,6 +4140,7 @@ mod tests {
         assert!(tspu);
 
         ACTIVE_RUN.lock().status.applied_profile = prev_active;
+        crate::ws::set_tls_enabled(prev_tls);
         crate::ws::set_tls_client_hello_split_enabled(prev_split);
         crate::config::set_tls_split_all_domains_enabled(prev_split_all);
         crate::config::set_tls_record_fragment_enabled(prev_frag);
@@ -3880,6 +4153,7 @@ mod tests {
     fn autopilot_three_modes_and_emergency_rescue_semantics() {
         let _lock = AUTOPILOT_TEST_LOCK.lock();
         let prev_mode = get_auto_pilot_mode();
+        let prev_tls = crate::ws::is_tls_enabled();
         let prev_split = crate::ws::is_tls_client_hello_split_enabled();
         let prev_split_all = crate::config::is_tls_split_all_domains_enabled();
         let prev_split_mode = crate::config::get_tls_split_mode_str();
@@ -3916,6 +4190,7 @@ mod tests {
         assert!(!get_live_autopilot_telemetry().emergency_rescue_applied);
 
         // 2. Mode EMERGENCY_RESCUE: leaves healthy sessions untouched, rescues startup AND mid-session outages.
+        crate::ws::set_tls_enabled(false);
         set_auto_pilot_mode(AUTOPILOT_MODE_EMERGENCY_RESCUE);
         assert_eq!(get_auto_pilot_mode(), AUTOPILOT_MODE_EMERGENCY_RESCUE);
         assert!(!is_auto_pilot_enabled());
@@ -3943,6 +4218,9 @@ mod tests {
         assert!(crate::config::is_media_cdn_stripe_enabled());
         assert!(crate::config::is_socks5_safe_media_handshake_enabled());
         assert!(crate::config::is_ws_http_fallback_enabled());
+        assert!(crate::ws::is_tls_enabled());
+        assert!(crate::ws::is_tls_client_hello_split_enabled());
+        assert!(snap.emergency_rescue_actions.iter().any(|a| a == "tls_enabled=true"));
         assert_eq!(
             crate::config::get_media_gateway_mode(),
             crate::config::MEDIA_GATEWAY_FLOWSEAL_220
@@ -3953,6 +4231,7 @@ mod tests {
         assert!(get_live_autopilot_telemetry().emergency_rescue_recovered);
 
         // Mid-session Chat outage after prior success at t=100_000: 5 fails at t=120_000 (>= 15s gap) -> Stage 1
+        crate::ws::set_tls_enabled(false);
         crate::ws::set_tls_client_hello_split_enabled(false);
         for _ in 0..5 {
             record_plane_outcome_at(2, false, false, 0, 120_000);
@@ -3961,6 +4240,7 @@ mod tests {
         assert!(snap2.emergency_rescue_applied);
         assert!(!snap2.emergency_rescue_recovered);
         assert_eq!(snap2.emergency_rescue_reason, "chat_outage_rescue");
+        assert!(crate::ws::is_tls_enabled());
         assert!(crate::ws::is_tls_client_hello_split_enabled());
 
         // Stage 2 escalation after >= 20s + 3 more failures, then capped cleanly at Stage 2.
@@ -3988,6 +4268,7 @@ mod tests {
             let mut ph = PLANE_HEALTH.lock();
             reset_plane_health_for_handover(&mut ph);
         }
+        crate::ws::set_tls_enabled(prev_tls);
         crate::ws::set_tls_client_hello_split_enabled(prev_split);
         crate::config::set_tls_split_all_domains_enabled(prev_split_all);
         crate::config::set_tls_split_mode_str(prev_split_mode);
@@ -4230,5 +4511,70 @@ mod tests {
         reset_calibration_cache();
         CFPROXY.write().cache_dir = prev_dir;
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn route_fp_is_v4_only_detects_missing_ipv6_route() {
+        assert!(route_fp_is_v4_only("v4:10.1.2.3|v6:"));
+        assert!(!route_fp_is_v4_only("v4:10.1.2.3|v6:2001:db8::1"));
+        assert!(!route_fp_is_v4_only("v4:|v6:2001:db8::1"));
+        assert!(!route_fp_is_v4_only("offline"));
+    }
+
+    #[test]
+    fn generation_change_clears_stale_profile_and_drops_stale_failures() {
+        let _lock = AUTOPILOT_TEST_LOCK.lock();
+        let prev_mode = get_auto_pilot_mode();
+        let prev_active = ACTIVE_RUN.lock().status.clone();
+        let cur_gen = crate::generation_guard::current_network();
+
+        set_auto_pilot_mode(AUTOPILOT_MODE_EMERGENCY_RESCUE);
+        {
+            let mut ph = PLANE_HEALTH.lock();
+            reset_plane_health_for_handover(&mut ph);
+            ph.generation = cur_gen;
+            ph.snapshot.network_online = true;
+        }
+        // Stale pre-handover failure MUST be ignored on the current generation.
+        for _ in 0..5 {
+            record_plane_outcome_for_gen(cur_gen.saturating_sub(1), 2, false, false, 0);
+        }
+        assert_eq!(PLANE_HEALTH.lock().snapshot.chats_consecutive_fails, 0);
+
+        {
+            let mut guard = ACTIVE_RUN.lock();
+            guard.status.generation = cur_gen;
+            guard.status.state = "timed_out_partial_started".to_string();
+            guard.status.staged_profile_ready = true;
+            guard.status.applied_profile = Some(CalibratedProfile {
+                diagnosis_code: "OFFLINE".to_string(),
+                ..CalibratedProfile::default()
+            });
+        }
+        let next_gen = cur_gen.saturating_add(1);
+        on_network_generation_changed(next_gen);
+        {
+            let guard = ACTIVE_RUN.lock();
+            assert_eq!(guard.status.generation, next_gen);
+            assert_eq!(guard.status.state, "idle");
+            assert!(guard.status.applied_profile.is_none());
+            assert!(!guard.status.staged_profile_ready);
+        }
+
+        // Restore active run and plane health cleanly
+        {
+            let mut ph = PLANE_HEALTH.lock();
+            ph.generation = cur_gen;
+            reset_plane_health_for_handover(&mut ph);
+        }
+        ACTIVE_RUN.lock().status = prev_active;
+        set_auto_pilot_mode(prev_mode);
+    }
+
+    #[test]
+    fn probe_budget_reserves_triage_tail() {
+        assert_eq!(compute_probe_budget_ms(45_000), 39_000);
+        assert_eq!(compute_probe_budget_ms(14_000), 8_000);
+        assert_eq!(compute_probe_budget_ms(10_000), 8_000);
     }
 }

@@ -1134,7 +1134,7 @@ async fn bridge_h2_core(
                     && !session_cancel.is_cancelled()
                     && !crate::network_profile::is_network_offline()
                 {
-                    crate::autopilot::record_plane_outcome(effective_dc, true, false, 0);
+                    crate::autopilot::record_plane_outcome_for_gen(net_gen, effective_dc, true, false, 0);
                     let mode_str = if scope == ProtoScope::Socks5 {
                         "socks5"
                     } else {

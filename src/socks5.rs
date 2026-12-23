@@ -475,6 +475,7 @@ async fn handle_socks5_telegram_client<F, Fut>(
     Fut: std::future::Future<Output = Option<(RawWebSocket, String)>>,
 {
     crate::autopilot::maybe_detect_native_network_change("socks5");
+    let expected_gen = crate::generation_guard::snapshot();
     let optimistic = SOCKS5_OPTIMISTIC_RESPONSE.load(Ordering::Relaxed);
     let worker_enabled = CFPROXY_ENABLED.load(Ordering::Relaxed);
     let uplink_mode = crate::config::get_socks5_uplink_mode();
@@ -492,6 +493,12 @@ async fn handle_socks5_telegram_client<F, Fut>(
         && !(is_early_media && crate::config::is_socks5_safe_media_handshake_enabled());
 
     if crate::cfproxy::is_uplink_temporarily_blocked() {
+        // Pace fast rejects so clients (e.g. tgnet) cannot spin at ~200 req/s while backoff is open.
+        // Cancellation wakes immediately on network handover or proxy stop.
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            _ = tokio::time::sleep(Duration::from_millis(350)) => {}
+        }
         let _ = client
             .write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
             .await;
@@ -611,7 +618,7 @@ async fn handle_socks5_telegram_client<F, Fut>(
                 return;
             }
             if !cancel.is_cancelled() && !crate::network_profile::is_network_offline() {
-                crate::autopilot::record_plane_outcome(dc, is_media, false, 0);
+                crate::autopilot::record_plane_outcome_for_gen(expected_gen.network, dc, is_media, false, 0);
                 crate::autopilot::maybe_detect_native_network_change("socks5");
             }
             lwarn!(
@@ -777,7 +784,7 @@ async fn handle_socks5_telegram_client<F, Fut>(
             None => {
                 if !cancel.is_cancelled() {
                     if !crate::network_profile::is_network_offline() {
-                        crate::autopilot::record_plane_outcome(ws_dc, ws_is_media, false, 0);
+                        crate::autopilot::record_plane_outcome_for_gen(expected_gen.network, ws_dc, ws_is_media, false, 0);
                         crate::autopilot::maybe_detect_native_network_change("socks5");
                     }
                     lwarn!(
@@ -836,7 +843,7 @@ async fn handle_socks5_telegram_client<F, Fut>(
             if let Err(e) = ws.send(&patched_init_head).await {
                 let _ = ws.close().await;
                 if !cancel.is_cancelled() && !crate::network_profile::is_network_offline() {
-                    crate::autopilot::record_plane_outcome(ws_dc, is_media, false, 0);
+                    crate::autopilot::record_plane_outcome_for_gen(expected_gen.network, ws_dc, is_media, false, 0);
                     crate::autopilot::maybe_detect_native_network_change("socks5");
                 }
                 lwarn!("SOCKS5 Flowseal first 64-byte handshake write failed: {:?}", e);
@@ -847,7 +854,7 @@ async fn handle_socks5_telegram_client<F, Fut>(
             if let Err(e) = ws.send(&init_buf).await {
                 let _ = ws.close().await;
                 if !cancel.is_cancelled() && !crate::network_profile::is_network_offline() {
-                    crate::autopilot::record_plane_outcome(ws_dc, is_media, false, 0);
+                    crate::autopilot::record_plane_outcome_for_gen(expected_gen.network, ws_dc, is_media, false, 0);
                     crate::autopilot::maybe_detect_native_network_change("socks5");
                 }
                 lwarn!("SOCKS5 custom worker first packet write failed: {:?}", e);
@@ -2551,7 +2558,7 @@ pub async fn bridge_socks5_ws_isolated(
                     is_media,
                     &base_domain,
                 );
-                crate::autopilot::record_plane_outcome(dc, is_media, false, 0);
+                crate::autopilot::record_plane_outcome_for_gen(cur_gen, dc, is_media, false, 0);
                 crate::autopilot::maybe_detect_native_network_change("socks5");
             }
 

@@ -1351,7 +1351,7 @@ pub async fn bridge_ws_isolated(
                     is_media,
                     &base_domain,
                 );
-                crate::autopilot::record_plane_outcome(dc, is_media, false, 0);
+                crate::autopilot::record_plane_outcome_for_gen(cur_gen, dc, is_media, false, 0);
                 crate::autopilot::maybe_detect_native_network_change("mtproto");
                 crate::node_independence::NODE_INDEPENDENCE_TRACKER
                     .write()
@@ -1928,6 +1928,7 @@ pub async fn dispatch_mtproto_uplink(
     cancel_token: CancellationToken,
 ) -> bool {
     let use_cf = CFPROXY_ENABLED.load(Ordering::Relaxed);
+    let expected_gen = crate::generation_guard::current_network();
 
     if use_cf {
         let is_flowseal = CFPROXY.read().user_domain.trim().is_empty();
@@ -1972,7 +1973,7 @@ pub async fn dispatch_mtproto_uplink(
                 });
                 if !from_pool {
                     if !cancel_token.is_cancelled() && !crate::network_profile::is_network_offline() {
-                        crate::autopilot::record_plane_outcome(dc, is_media, false, 0);
+                        crate::autopilot::record_plane_outcome_for_gen(expected_gen, dc, is_media, false, 0);
                         crate::autopilot::maybe_detect_native_network_change("mtproto");
                     }
                     return false;
@@ -1986,7 +1987,7 @@ pub async fn dispatch_mtproto_uplink(
                     cfproxy_acquire_fresh_ws(pool, dc, is_media, &cancel_token).await
                 else {
                     if !cancel_token.is_cancelled() && !crate::network_profile::is_network_offline() {
-                        crate::autopilot::record_plane_outcome(dc, is_media, false, 0);
+                        crate::autopilot::record_plane_outcome_for_gen(expected_gen, dc, is_media, false, 0);
                         crate::autopilot::maybe_detect_native_network_change("mtproto");
                     }
                     return false;
@@ -1996,7 +1997,7 @@ pub async fn dispatch_mtproto_uplink(
                         let _ = fresh_ws.close().await;
                     });
                     if !cancel_token.is_cancelled() && !crate::network_profile::is_network_offline() {
-                        crate::autopilot::record_plane_outcome(dc, is_media, false, 0);
+                        crate::autopilot::record_plane_outcome_for_gen(expected_gen, dc, is_media, false, 0);
                         crate::autopilot::maybe_detect_native_network_change("mtproto");
                     }
                     return false;
@@ -2036,7 +2037,7 @@ pub async fn dispatch_mtproto_uplink(
             return true;
         }
         if !cancel_token.is_cancelled() && !crate::network_profile::is_network_offline() {
-            crate::autopilot::record_plane_outcome(dc, is_media, false, 0);
+            crate::autopilot::record_plane_outcome_for_gen(expected_gen, dc, is_media, false, 0);
             crate::autopilot::maybe_detect_native_network_change("mtproto");
         }
     }

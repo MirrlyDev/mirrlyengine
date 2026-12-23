@@ -266,6 +266,11 @@ int StartAutoCalibration(const char* network_key, const char* local_mode, int fo
 void CancelAutoCalibration(void);
 char* GetAutoCalibrationStatusJson(void);
 void ResetAutoCalibrationCache(void);
+void SetAutoPilotAutoBootstrapEnabled(int enabled);
+void SetAutoPilotDeferredApply(int enabled);
+int ApplyCalibratedProfileNow(void);
+/** Caller must free returned string via FreeString(). */
+char* GetDiagnosticLogJson(void);
 
 /* Unified Engine Settings Inspection & Apply Contract (Free Get* strings via FreeString) */
 /** Caller must free returned string via FreeString(). */

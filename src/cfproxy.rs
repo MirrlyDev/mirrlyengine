@@ -1474,6 +1474,7 @@ async fn resolve_dual_stack_ips_uncached(
     // 2. System DNS failed or timed out: record short negative cooldown and NEVER poison DOH_CACHE
     // with static Anycast fallback IPs (which would turn offline into a 0ms dial loop).
     if crate::generation_guard::is_current(expected) {
+        crate::config::record_dns_error(&format!("{domain} system+doh failed (mode={doh_mode})"));
         DNS_NEGATIVE_CACHE
             .lock()
             .insert(domain.to_string(), (Instant::now() + Duration::from_secs(5), expected.network));
@@ -1733,14 +1734,23 @@ pub async fn resolve_via_best_doh(domain: &str) -> Option<(&'static str, Vec<IpA
     None
 }
 
-pub async fn probe_doh_provider_rtt(provider_name: &str, test_domain: &str) -> Option<u64> {
+pub async fn probe_doh_provider_with_ips(
+    provider_name: &str,
+    test_domain: &str,
+) -> Option<(u64, Vec<IpAddr>)> {
     let started = Instant::now();
     let ips = resolve_via_doh_provider(provider_name, test_domain).await;
     if ips.is_empty() {
         None
     } else {
-        Some(started.elapsed().as_millis().max(1) as u64)
+        Some((started.elapsed().as_millis().max(1) as u64, ips))
     }
+}
+
+pub async fn probe_doh_provider_rtt(provider_name: &str, test_domain: &str) -> Option<u64> {
+    probe_doh_provider_with_ips(provider_name, test_domain)
+        .await
+        .map(|(rtt, _)| rtt)
 }
 
 // ---------------------------------------------------------------------------
@@ -1861,7 +1871,10 @@ pub async fn cf_connect_domain_with_category(
         let allow_http_fallback = crate::ws::is_tls_enabled()
             && crate::config::is_ws_http_fallback_enabled()
             && !path.starts_with("/tcp");
-        let primary_timeout = if allow_http_fallback {
+        let allow_tls_fallback = !crate::ws::is_tls_enabled()
+            && crate::config::is_ws_http_fallback_enabled()
+            && !path.starts_with("/tcp");
+        let primary_timeout = if allow_http_fallback || allow_tls_fallback {
             phase_timeout.min(Duration::from_millis(2200))
         } else {
             phase_timeout
@@ -1972,6 +1985,41 @@ pub async fn cf_connect_domain_with_category(
                             SocketAddr::new(winner_addr.ip(), default_port),
                         );
                         mark_http_port80_rescue_success(expected, domain);
+                        return (Some(ws), winner_ip, None);
+                    }
+                } else if allow_tls_fallback && !is_canceled && !is_rate_limited && !is_unreachable {
+                    let tls_addrs: Vec<SocketAddr> = addrs_to_dial
+                        .iter()
+                        .map(|a| SocketAddr::new(a.ip(), 443))
+                        .collect();
+                    ldebug!(
+                        "CF HTTP 80 failed for {} ({}); attempting TLS 443 WS rescue",
+                        domain,
+                        e.compact()
+                    );
+                    if let Ok((ws, winner_addr)) =
+                        crate::ws::ws_connect_happy_eyeballs_split_with_tls(
+                            domain,
+                            domain,
+                            path,
+                            early_data,
+                            &tls_addrs,
+                            Duration::from_millis(2400),
+                            true,
+                        )
+                        .await
+                    {
+                        let winner_ip = winner_addr.ip().to_string();
+                        crate::linfo!(
+                            "CF TLS 443 rescue connected {} -> {}",
+                            domain,
+                            winner_ip
+                        );
+                        set_cached_winner(
+                            expected,
+                            domain,
+                            SocketAddr::new(winner_addr.ip(), default_port),
+                        );
                         return (Some(ws), winner_ip, None);
                     }
                 }

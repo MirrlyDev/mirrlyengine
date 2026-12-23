@@ -17,6 +17,8 @@ use mirrlyengine::{
     GetDialBudgetStatsJson, GetDohMode, SetBatteryQoSLevel, GetBatteryQoSLevel, SetDevicePowerTelemetry, SetAutoPilotMode,
     GetAutoPilotMode, GetEngineSettingsSchemaJson, GetEngineSettingsJson,
     ApplyEngineSettingsJson, SetCfProxyConfig, SoftHandoverReconnect,
+    SetAutoPilotAutoBootstrapEnabled, SetAutoPilotDeferredApply, ApplyCalibratedProfileNow,
+    GetDiagnosticLogJson,
 };
 use parking_lot::Mutex;
 use std::ffi::{CStr, CString};
@@ -1021,4 +1023,174 @@ fn set_cf_proxy_config_is_idempotent_and_soft_handover_reconnect_is_safe() {
     SoftHandoverReconnect();
 
     unsafe { SetCfProxyConfig(i32::from(prev_enabled), restore_dom.as_ptr()) };
+}
+
+#[test]
+fn diagnostic_ring_sanitizes_and_bounds_and_deferred_autopilot_exports_work() {
+    let _lock = FFI_TEST_LOCK.lock();
+
+    let raw = "route=v4:192.168.31.27|v6:fe80::1 secret=ee0123456789abcdef0123456789abcdef777777 dc=149.154.167.220 local=10.0.0.5 cgnat=100.64.1.2 ula=fd12:3456::1";
+    let clean = mirrlyengine::config::sanitize_diag_text(raw);
+    assert!(!clean.contains("192.168.31.27"), "route ipv4 leaked: {clean}");
+    assert!(!clean.contains("fe80::1"), "link-local ipv6 leaked: {clean}");
+    assert!(!clean.contains("ee0123456789"), "secret leaked: {clean}");
+    assert!(!clean.contains("10.0.0.5"), "private ipv4 leaked: {clean}");
+    assert!(!clean.contains("100.64.1.2"), "cgnat ipv4 leaked: {clean}");
+    assert!(!clean.contains("fd12:3456::1"), "ula ipv6 leaked: {clean}");
+    assert!(clean.contains("149.154.167.220"), "public Telegram DC IP should remain readable: {clean}");
+    assert!(clean.contains("<secret>"), "secret placeholder missing: {clean}");
+
+    for idx in 0..220 {
+        mirrlyengine::config::record_connect_stage("probe", &format!("step-{idx}"));
+    }
+    mirrlyengine::config::record_dns_error("dns timeout 192.168.1.1");
+    mirrlyengine::config::record_packet_error("tx", "broken pipe");
+
+    let ptr = GetDiagnosticLogJson();
+    assert!(!ptr.is_null());
+    let json_str = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+    unsafe { FreeString(ptr) };
+    let v: serde_json::Value = serde_json::from_str(&json_str).expect("valid diagnostic JSON");
+    assert_eq!(v["schema_version"], 1);
+    assert_eq!(v["last_connect_stage"], "dns");
+    assert!(v["last_dns_error"].as_str().unwrap_or("").contains("<local-ip>"));
+    assert!(v["last_packet_error"].as_str().unwrap_or("").contains("broken pipe"));
+    let entries = v["entries"].as_array().expect("entries array");
+    assert!(entries.len() <= 180, "diagnostic ring must stay bounded at <= 180 entries, got {}", entries.len());
+
+    // Deferred apply & auto-bootstrap toggles + safe cache rejection
+    SetAutoPilotAutoBootstrapEnabled(0);
+    SetAutoPilotDeferredApply(1);
+    assert!(!mirrlyengine::autopilot::is_auto_bootstrap_enabled());
+    assert!(mirrlyengine::autopilot::is_deferred_apply());
+
+    // Stats JSON exposes new diagnostic and mode flags
+    let stats_ptr = GetStatsJson();
+    let stats_str = unsafe { CStr::from_ptr(stats_ptr) }.to_string_lossy().into_owned();
+    unsafe { FreeString(stats_ptr) };
+    let stats: serde_json::Value = serde_json::from_str(&stats_str).expect("valid stats JSON");
+    assert_eq!(stats["autopilot_deferred_apply"], true);
+    assert_eq!(stats["autopilot_auto_bootstrap"], false);
+    assert_eq!(stats["last_connect_stage"], "dns");
+
+    // ApplyCalibratedProfileNow returns 0 or -1 when no healthy staged profile exists (never panics).
+    let rc = ApplyCalibratedProfileNow();
+    assert!(rc == 0 || rc == -1 || rc == 1);
+
+    // Offline / Whitelist / partial profiles must never be saved to 7-day cache.
+    let tmp_dir = std::env::temp_dir().join(format!("mirrly_ap_reject_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let prev_dir = {
+        let mut cfg = mirrlyengine::config::CFPROXY.write();
+        let p = cfg.cache_dir.clone();
+        cfg.cache_dir = tmp_dir.to_string_lossy().to_string();
+        p
+    };
+    ResetAutoCalibrationCache();
+    let offline_prof = mirrlyengine::autopilot::CalibratedProfile {
+        network_key: "test-off".to_string(),
+        local_mode: "socks5".to_string(),
+        diagnosis_code: "OFFLINE".to_string(),
+        chats_ok: false,
+        media_ok: false,
+        ..mirrlyengine::autopilot::CalibratedProfile::default()
+    };
+    mirrlyengine::autopilot::save_cached_profile(offline_prof);
+    assert!(mirrlyengine::autopilot::lookup_cached_profile("test-off", "socks5").is_none());
+
+    let whitelist_prof = mirrlyengine::autopilot::CalibratedProfile {
+        network_key: "test-wl".to_string(),
+        local_mode: "socks5".to_string(),
+        diagnosis_code: "REGIONAL_WHITELIST".to_string(),
+        chats_ok: true,
+        ..mirrlyengine::autopilot::CalibratedProfile::default()
+    };
+    mirrlyengine::autopilot::save_cached_profile(whitelist_prof);
+    assert!(mirrlyengine::autopilot::lookup_cached_profile("test-wl", "socks5").is_none());
+
+    let http80_degraded = mirrlyengine::autopilot::CalibratedProfile {
+        network_key: "test-h80-deg".to_string(),
+        local_mode: "socks5".to_string(),
+        tls_enabled: false,
+        diagnosis_code: "DEGRADED_OR_RATE_LIMITED".to_string(),
+        chats_ok: true,
+        ..mirrlyengine::autopilot::CalibratedProfile::default()
+    };
+    mirrlyengine::autopilot::save_cached_profile(http80_degraded);
+    assert!(mirrlyengine::autopilot::lookup_cached_profile("test-h80-deg", "socks5").is_none());
+
+    mirrlyengine::config::CFPROXY.write().cache_dir = prev_dir;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    SetAutoPilotDeferredApply(0);
+    SetAutoPilotAutoBootstrapEnabled(1);
+}
+
+#[test]
+fn diag_stage_preservation_json_quotes_offline_guard_and_ws_recovery_mapping() {
+    let _lock = FFI_TEST_LOCK.lock();
+
+    // 1. sanitize_diag_text must preserve JSON closing quotes around route_fingerprint.
+    let raw_json = r#"{"route_fingerprint":"v4:192.168.1.10|v6:","ok":true}"#;
+    let clean_json = mirrlyengine::config::sanitize_diag_text(raw_json);
+    assert_eq!(clean_json, r#"{"route_fingerprint":"v4:<ip>|v6:","ok":true}"#);
+
+    // 2. tcp_ok must not mask an active ws_upgrade_fail stage; ws_101 clears stale errors.
+    mirrlyengine::config::clear_diag_connect_errors();
+    mirrlyengine::config::record_connect_error("ws_upgrade_fail", "kws2.example.org: Timeout");
+    mirrlyengine::config::record_connect_stage("tcp_ok", "kws2.example.org 65ms");
+    let (stage, err, _dns, _pkt) = mirrlyengine::config::get_diag_stage_snapshot();
+    assert_eq!(stage, "ws_upgrade_fail");
+    assert!(err.contains("Timeout"));
+
+    mirrlyengine::config::record_connect_stage("ws_101", "kws2.example.org colo=HEL");
+    let (stage_ok, err_ok, dns_ok, pkt_ok) = mirrlyengine::config::get_diag_stage_snapshot();
+    assert_eq!(stage_ok, "ws_101");
+    assert!(err_ok.is_empty());
+    assert!(dns_ok.is_empty());
+    assert!(pkt_ok.is_empty());
+
+    // 3. Stale errors clear cleanly on network generation change.
+    mirrlyengine::config::record_dns_error("kws2.example.org system+doh failed (mode=adguard)");
+    mirrlyengine::config::clear_diag_connect_errors();
+    let (_s2, e2, d2, _p2) = mirrlyengine::config::get_diag_stage_snapshot();
+    assert!(e2.is_empty());
+    assert!(d2.is_empty());
+
+    // 4. Offline-skipped DC probes must report OFFLINE rather than false REGIONAL_WHITELIST.
+    let (code_off, _) = mirrlyengine::autopilot::classify_network_diagnosis_with_offline_guard(
+        0, false, true, 3, false, -1, 0, false,
+    );
+    assert_eq!(code_off, "OFFLINE");
+    let (code_wl, _) = mirrlyengine::autopilot::classify_network_diagnosis_with_offline_guard(
+        0, true, false, 3, false, -1, 0, false,
+    );
+    assert_eq!(code_wl, "REGIONAL_WHITELIST");
+
+    // 5. WS upgrade timeouts must map to TcpTimeout (not OpenWorkerCircuit / HttpUpgradeRejected).
+    use mirrlyengine::recovery::RecoveryCause;
+    use mirrlyengine::ws::{ws_upgrade_error_recovery_cause, WsError, WsHandshakeError};
+    assert_eq!(ws_upgrade_error_recovery_cause(&WsError::Canceled), None);
+    assert_eq!(
+        ws_upgrade_error_recovery_cause(&WsError::Timeout),
+        Some(RecoveryCause::TcpTimeout)
+    );
+    assert_eq!(
+        ws_upgrade_error_recovery_cause(&WsError::Handshake(WsHandshakeError {
+            status_code: 429,
+            status_line: "HTTP/1.1 429 Too Many Requests".to_string(),
+            headers: std::collections::HashMap::new(),
+            location: String::new(),
+        })),
+        Some(RecoveryCause::RateLimited429)
+    );
+    assert_eq!(
+        ws_upgrade_error_recovery_cause(&WsError::Handshake(WsHandshakeError {
+            status_code: 403,
+            status_line: "HTTP/1.1 403 Forbidden".to_string(),
+            headers: std::collections::HashMap::new(),
+            location: String::new(),
+        })),
+        Some(RecoveryCause::HttpUpgradeRejected)
+    );
 }
